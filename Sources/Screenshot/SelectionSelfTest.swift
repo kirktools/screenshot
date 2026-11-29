@@ -118,15 +118,28 @@ import AppKit
                  entry(CGRect(x: 0, y: -700, width: 1000, height: 37), layer: Int(CGWindowLevelForKey(.mainMenuWindow)))]
     let multiBars = WindowPreselection.regions(from: multi, excludingPID: 99, screenTop: 900, desktop: multiDesktop, screens: [primary, left, above])
     try require(multiBars == [CGRect(x: -1200, y: 576, width: 1200, height: 24), CGRect(x: 0, y: 1563, width: 1000, height: 37)], "负坐标/上方显示器的菜单栏坐标转换错误")
+    let appPopup = CGRect(x: 657, y: -44, width: 507, height: 1013)
+    let popupLayer = Int(CGWindowLevelForKey(.popUpMenuWindow))
+    let appPopupCandidates = WindowPreselection.regions(from: [
+        entry(appPopup, pid: 19, layer: popupLayer),
+        entry(primary, pid: 19, layer: popupLayer),
+        entry(primary)
+    ], excludingPID: 99, screenTop: 900, desktop: primary, workAreas: [workArea])
+    var appPopupState = RegionSelectionState(candidates: appPopupCandidates)
+    let appPopupPoint = CGPoint(x: appPopup.midX, y: 900 - appPopup.midY)
+    appPopupState.mouseDown(at: appPopupPoint)
+    try require(appPopupCandidates.count == 2
+                && appPopupState.mouseUp(at: appPopupPoint) == CGRect(x: 657, y: 0, width: 507, height: 900),
+                "弹出菜单层的应用面板未被单击选中，或误纳入整屏遮罩")
     let rejected = [entry(CGRect(x: 0, y: -24, width: 1440, height: 24), layer: Int(CGWindowLevelForKey(.mainMenuWindow))),
                     entry(CGRect(x: 0, y: 30, width: 1440, height: 24), layer: Int(CGWindowLevelForKey(.mainMenuWindow))),
-                    entry(CGRect(x: 1000, y: -182, width: 440, height: 1265), layer: Int(CGWindowLevelForKey(.statusWindow))),
+                    entry(CGRect(x: 1057, y: -208, width: 383, height: 1316), layer: Int(CGWindowLevelForKey(.statusWindow))),
                     entry(CGRect(x: 0, y: 0, width: 1440, height: 24), pid: 99, layer: Int(CGWindowLevelForKey(.mainMenuWindow))),
                     entry(CGRect(x: 0, y: 0, width: 1440, height: 24), layer: Int(CGWindowLevelForKey(.mainMenuWindow)), alpha: 0),
                     entry(CGRect(x: 0, y: 0, width: 1440, height: 24)),
-                    entry(CGRect(x: 0, y: 0, width: 200, height: 200), layer: Int(CGWindowLevelForKey(.popUpMenuWindow)))]
+                    entry(CGRect(x: 0, y: 0, width: 200, height: 200), layer: Int(CGWindowLevelForKey(.screenSaverWindow)))]
     try require(WindowPreselection.regions(from: rejected, excludingPID: 99, screenTop: 900, desktop: primary).isEmpty,
-                "隐藏菜单栏、非顶部窗口、通知面板、自身窗口、透明条带、小普通窗口或下拉菜单被误选")
+                "隐藏菜单栏、非顶部窗口、屏幕边缘条带、自身窗口、透明条带、小普通窗口或高层遮罩被误选")
     let thinSelector = RegionSelector()
     let actualScreen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main!
     let thinBar = CGRect(x: actualScreen.frame.minX, y: actualScreen.frame.maxY - 24, width: actualScreen.frame.width, height: 24)

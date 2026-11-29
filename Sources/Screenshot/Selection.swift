@@ -42,8 +42,8 @@ enum WindowPreselection {
                     } else { menuBars.append(bar) }
                 }
             } else {
-                // 普通浮窗和模态弹窗保留系统顺序。屏幕级背景与菜单级窗口不参与。
-                let floating = layer.intValue > 0 && layer.intValue < popupMenuLevel
+                // 普通浮窗和模态弹窗保留系统顺序。独立弹出菜单也可预选，排除整屏背景和更高层的装饰窗口。
+                let floating = layer.intValue > 0 && layer.intValue <= popupMenuLevel
                     && !backdropBounds.contains { area in
                         let buffered = rect.insetBy(dx: -1, dy: -1)
                         guard buffered.intersects(area) else { return false }
