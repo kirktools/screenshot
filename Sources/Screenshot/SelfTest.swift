@@ -44,6 +44,7 @@ import StitchCore
     let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                         space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: CGDataProvider(data: data)!, decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
     try runCaptureResizeSelfTest(image: image)
+    try runShapeEditingSelfTest(image: image)
     let a = image.cropping(to: CGRect(x: 0, y: 0, width: width, height: 260))!
     let b = image.cropping(to: CGRect(x: 0, y: 100, width: width, height: 260))!
     let match = StitchMatcher().match(previous: a.grayFrame(), next: b.grayFrame())
@@ -345,6 +346,63 @@ import StitchCore
     try require(firstRequests == 2, "新进程没有调用系统接口")
     restarted.dismissPermissionHint(); delegate.dismissPermissionHint()
     print("权限流程：首次截图原生请求、显式重试、旧记录不阻断、快捷键防重复及系统设置直达通过")
+}
+
+@MainActor private func runShapeEditingSelfTest(image: CGImage) throws {
+    let canvas = EditorCanvas(image: image)
+    canvas.maximumZoom = 0.5
+    canvas.layoutImage()
+    let window = NSWindow(contentRect: canvas.frame, styleMask: .borderless, backing: .buffered, defer: false)
+    window.isReleasedWhenClosed = false
+    window.contentView = canvas
+    defer { window.close() }
+
+    func event(_ type: NSEvent.EventType, x: CGFloat, y: CGFloat) -> NSEvent {
+        let location = canvas.convert(CGPoint(x: x * canvas.zoom, y: y * canvas.zoom), to: nil)
+        return NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: 0,
+                                  windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+    }
+    func require(_ condition: Bool, _ message: String) throws {
+        if !condition { throw CaptureError.message(message) }
+    }
+
+    for tool in [EditTool.rectangle, .ellipse] {
+        canvas.tool = tool
+        canvas.selectedColor = .blue
+        canvas.strokeWidth = 4
+        canvas.mouseDown(with: event(.leftMouseDown, x: 100, y: 120))
+        canvas.mouseUp(with: event(.leftMouseUp, x: 30, y: 40))
+        try require(canvas.state.annotations.count == 1, "未创建形状")
+        let original = canvas.state.annotations[0]
+
+        // 切换工具清除选择，然后从轮廓重新选中已有形状。
+        canvas.tool = .arrow
+        canvas.tool = tool
+        canvas.mouseDown(with: event(.leftMouseDown, x: 65, y: 40))
+        canvas.mouseUp(with: event(.leftMouseUp, x: 65, y: 40))
+        canvas.mouseDown(with: event(.leftMouseDown, x: 65, y: 80))
+        canvas.mouseDragged(with: event(.leftMouseDragged, x: 75, y: 100))
+        try require(canvas.state.annotations[0].rect == original.rect, "拖动预览提前修改了提交状态")
+        canvas.mouseUp(with: event(.leftMouseUp, x: 75, y: 100))
+        let moved = original.rect.offsetBy(dx: 10, dy: 20)
+        try require(canvas.state.annotations[0].rect == moved, "移动形状位置错误")
+
+        canvas.mouseDown(with: event(.leftMouseDown, x: moved.maxX, y: moved.maxY))
+        canvas.mouseDragged(with: event(.leftMouseDragged, x: 125, y: 158))
+        canvas.mouseUp(with: event(.leftMouseUp, x: 130, y: 165))
+        let resized = canvas.state.annotations[0]
+        try require(canvas.state.annotations.count == 1 && resized.rect == CGRect(x: 40, y: 60, width: 90, height: 105),
+                    "缩放形状未固定对角或未使用松开位置")
+        try require(resized.tool == tool && resized.color == .blue && resized.lineWidth == 8, "缩放修改了形状样式")
+        canvas.undo(nil)
+        try require(canvas.state.annotations[0].rect == moved, "一次撤销应还原整个缩放手势")
+        canvas.undo(nil)
+        try require(canvas.state.annotations[0].rect == original.rect, "一次撤销应还原整个移动手势")
+        canvas.redo(nil); canvas.redo(nil)
+        try require(canvas.state.annotations[0].rect == resized.rect, "重做未恢复形状调整")
+        canvas.undo(nil); canvas.undo(nil); canvas.undo(nil)
+        try require(canvas.state.annotations.isEmpty, "选择形状产生了额外撤销记录")
+    }
 }
 
 @MainActor private func runTextObjectSelfTest() throws {
