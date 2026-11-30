@@ -2,6 +2,7 @@ import AppKit
 
 enum EditTool: String, CaseIterable {
     case crop = "裁剪", arrow = "箭头", rectangle = "矩形", ellipse = "圆形", text = "文字", redact = "打码"
+    var isShape: Bool { self == .rectangle || self == .ellipse }
 }
 enum AnnotationColor: String, CaseIterable {
     case red = "红色", orange = "橙色", yellow = "黄色", green = "绿色", blue = "蓝色", white = "白色", black = "黑色"
@@ -65,6 +66,46 @@ struct EditState {
     var captureRegion: CGRect?
 }
 
+private struct ShapeEditGesture {
+    let index: Int
+    let original: Annotation
+    let pointer: CGPoint
+    let edges: CaptureEdges
+
+    @MainActor func cursor(dragging: Bool) -> NSCursor {
+        if !edges.isEmpty { return ResizeHandles.cursor(for: edges) }
+        return dragging ? .closedHand : .openHand
+    }
+
+    func annotation(at point: CGPoint) -> Annotation {
+        let rect = original.rect
+        let dx = point.x - pointer.x, dy = point.y - pointer.y
+        var result = original
+        if !edges.isEmpty {
+            let minWidth = min(4, rect.width), minHeight = min(4, rect.height)
+            result.start = CGPoint(x: edges.contains(.left) ? min(rect.maxX - minWidth, rect.minX + dx) : rect.minX,
+                                   y: edges.contains(.top) ? min(rect.maxY - minHeight, rect.minY + dy) : rect.minY)
+            result.end = CGPoint(x: edges.contains(.right) ? max(rect.minX + minWidth, rect.maxX + dx) : rect.maxX,
+                                 y: edges.contains(.bottom) ? max(rect.minY + minHeight, rect.maxY + dy) : rect.maxY)
+        } else {
+            result.start = CGPoint(x: original.start.x + dx, y: original.start.y + dy)
+            result.end = CGPoint(x: original.end.x + dx, y: original.end.y + dy)
+        }
+        return result
+    }
+
+    static func handles(in rect: CGRect) -> [(point: CGPoint, edges: CaptureEdges)] {
+        [(CGPoint(x: rect.minX, y: rect.minY), [.left, .top]),
+         (CGPoint(x: rect.maxX, y: rect.minY), [.right, .top]),
+         (CGPoint(x: rect.minX, y: rect.maxY), [.left, .bottom]),
+         (CGPoint(x: rect.maxX, y: rect.maxY), [.right, .bottom]),
+         (CGPoint(x: rect.midX, y: rect.minY), .top),
+         (CGPoint(x: rect.midX, y: rect.maxY), .bottom),
+         (CGPoint(x: rect.minX, y: rect.midY), .left),
+         (CGPoint(x: rect.maxX, y: rect.midY), .right)]
+    }
+}
+
 /// 预览和导出共用此函数；所有几何数据均使用图片像素、左上原点。
 @MainActor func paint(_ state: EditState, transient: Annotation? = nil) {
     state.image.nsImage.draw(in: CGRect(x: 0, y: 0, width: state.image.width, height: state.image.height), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
@@ -110,7 +151,16 @@ struct EditState {
 
 @MainActor final class EditorCanvas: NSView, NSTextFieldDelegate {
     var state: EditState
-    var tool: EditTool = .rectangle
+    var tool: EditTool = .rectangle {
+        didSet {
+            if !tool.isShape { clearShapeSelection() }
+            if let window { updateShapeCursor(at: window.mouseLocationOutsideOfEventStream) }
+        }
+    }
+    private var selectedShape: Int?
+    private var shapeGesture: ShapeEditGesture?
+    private var shapePreview: Annotation?
+    private var shapeTrackingArea: NSTrackingArea?
     var selectedColor: AnnotationColor = .red
     var strokeWidth: CGFloat = 3
     private var newTextFontSize: CGFloat = 28
@@ -142,6 +192,32 @@ struct EditState {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let shapeTrackingArea { removeTrackingArea(shapeTrackingArea) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        shapeTrackingArea = tracking
+    }
+    override func mouseMoved(with event: NSEvent) { updateShapeCursor(at: event.locationInWindow) }
+    override func mouseEntered(with event: NSEvent) { updateShapeCursor(at: event.locationInWindow) }
+    override func cursorUpdate(with event: NSEvent) { updateShapeCursor(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) {
+        if tool.isShape && shapeGesture == nil { NSCursor.arrow.set() }
+    }
+
+    private func updateShapeCursor(at location: CGPoint) {
+        // 截图区边缘的调整视图优先处理自己的光标。
+        guard window?.contentView?.hitTest(location) === self else { return }
+        if let shapeGesture {
+            shapeGesture.cursor(dragging: true).set()
+        } else if tool.isShape, drag == nil, let edit = shapeEdit(at: imagePoint(location)) {
+            edit.cursor(dragging: false).set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
     func layoutImage() {
         zoom = min(maximumZoom, preferredWidth / CGFloat(state.image.width))
         setFrameSize(CGSize(width: CGFloat(state.image.width) * zoom, height: CGFloat(state.image.height) * zoom))
@@ -151,8 +227,12 @@ struct EditState {
         NSGraphicsContext.saveGraphicsState()
         NSAffineTransform.transformScale(zoom).concat()
         var visible = state
+        if let shapeGesture, let shapePreview { visible.annotations[shapeGesture.index] = shapePreview }
         if let editingText, visible.annotations.indices.contains(editingText) { visible.annotations.remove(at: editingText) }
         paint(visible, transient: drag)
+        if tool.isShape, let selectedShape, visible.annotations.indices.contains(selectedShape) {
+            drawShapeSelection(visible.annotations[selectedShape].rect)
+        }
         if let selectedText, state.annotations.indices.contains(selectedText), editingText == nil, tool == .text {
             let a = state.annotations[selectedText]
             NSGraphicsContext.saveGraphicsState()
@@ -170,13 +250,72 @@ struct EditState {
         }
         NSGraphicsContext.restoreGraphicsState()
     }
+    private func drawShapeSelection(_ rect: CGRect) {
+        NSColor.systemTeal.setStroke()
+        let border = NSBezierPath(rect: rect)
+        border.lineWidth = 1 / zoom
+        border.setLineDash([4 / zoom, 3 / zoom], count: 2, phase: 0)
+        border.stroke()
+
+        NSColor.white.setFill()
+        for (point, _) in ShapeEditGesture.handles(in: rect) {
+            let handle = NSBezierPath(rect: CGRect(x: point.x - 4 / zoom, y: point.y - 4 / zoom,
+                                                   width: 8 / zoom, height: 8 / zoom))
+            handle.lineWidth = 1 / zoom
+            handle.fill()
+            handle.stroke()
+        }
+    }
+    private func clearShapeSelection() {
+        selectedShape = nil
+        shapeGesture = nil
+        shapePreview = nil
+        needsDisplay = true
+    }
+    private func shapeEdit(at point: CGPoint) -> ShapeEditGesture? {
+        if let selectedShape, state.annotations.indices.contains(selectedShape) {
+            let shape = state.annotations[selectedShape]
+            let handles = ShapeEditGesture.handles(in: shape.rect)
+            let nearest = handles.min {
+                hypot($0.point.x - point.x, $0.point.y - point.y) < hypot($1.point.x - point.x, $1.point.y - point.y)
+            }
+            let hitRadius = min(8 / zoom, hypot(shape.rect.width, shape.rect.height) / 3)
+            if let nearest, hypot(nearest.point.x - point.x, nearest.point.y - point.y) <= hitRadius {
+                return ShapeEditGesture(index: selectedShape, original: shape, pointer: point, edges: nearest.edges)
+            }
+        }
+
+        let index = state.annotations.indices.reversed().first { index in
+            let shape = state.annotations[index]
+            guard shape.tool.isShape else { return false }
+            let path = shape.tool == .ellipse
+                ? CGPath(ellipseIn: shape.rect, transform: nil)
+                : CGPath(rect: shape.rect, transform: nil)
+            let lineWidth = shape.lineWidth > 0 ? shape.lineWidth : max(3, CGFloat(state.image.width) / 360)
+            return (index == selectedShape && path.contains(point))
+                || path.copy(strokingWithWidth: lineWidth + 10 / zoom, lineCap: .round, lineJoin: .miter, miterLimit: 10).contains(point)
+        }
+        guard let index else { return nil }
+        return ShapeEditGesture(index: index, original: state.annotations[index], pointer: point, edges: [])
+    }
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { if textTransform != nil { endTextTransform(cancel: true) } else { cancelRequested?() } }
+        if event.keyCode == 53 {
+            if shapeGesture != nil {
+                shapeGesture = nil
+                shapePreview = nil
+                needsDisplay = true
+                if let window { updateShapeCursor(at: window.mouseLocationOutsideOfEventStream) }
+            } else if textTransform != nil { endTextTransform(cancel: true) }
+            else { cancelRequested?() }
+        }
         else if event.keyCode == 36 || event.keyCode == 76 { finishRequested?() }
         else { super.keyDown(with: event) }
     }
     private func point(_ event: NSEvent) -> CGPoint {
-        let p = convert(event.locationInWindow, from: nil)
+        imagePoint(event.locationInWindow)
+    }
+    private func imagePoint(_ location: CGPoint) -> CGPoint {
+        let p = convert(location, from: nil)
         return CGPoint(x: min(max(0, p.x / zoom), CGFloat(state.image.width)), y: min(max(0, p.y / zoom), CGFloat(state.image.height)))
     }
     override func mouseDown(with event: NSEvent) {
@@ -201,7 +340,18 @@ struct EditState {
             field.textColor = textColor.value; field.delegate = self
             field.target = self; field.action = #selector(finishText)
             textField = field; addSubview(field); window?.makeFirstResponder(field)
-        } else { drag = Annotation(tool: tool, start: p, end: p, color: selectedColor, lineWidth: strokeWidth / zoom) }
+        } else {
+            if tool.isShape {
+                shapeGesture = shapeEdit(at: p)
+                selectedShape = shapeGesture?.index
+                needsDisplay = true
+                if let shapeGesture {
+                    shapeGesture.cursor(dragging: true).set()
+                    return
+                }
+            }
+            drag = Annotation(tool: tool, start: p, end: p, color: selectedColor, lineWidth: strokeWidth / zoom)
+        }
     }
     /// 输入控件独立于标注原点：靠边时移动编辑框，不改变最终文字位置。
     func configureTextInput(_ field: NSTextField, at origin: CGPoint) {
@@ -248,6 +398,12 @@ struct EditState {
         return false
     }
     override func mouseDragged(with event: NSEvent) {
+        if let shapeGesture {
+            shapePreview = shapeGesture.annotation(at: point(event))
+            shapeGesture.cursor(dragging: true).set()
+            needsDisplay = true
+            return
+        }
         if textTransform != nil { updateTextTransform(at: point(event)); return }
         if let movingText, let selectedText {
             let p = point(event), delta = CGPoint(x: p.x-movingText.point.x, y: p.y-movingText.point.y)
@@ -257,6 +413,19 @@ struct EditState {
         guard let a = drag else { return }; drag = Annotation(tool: a.tool, start: a.start, end: point(event), color: a.color, lineWidth: a.lineWidth); needsDisplay = true
     }
     override func mouseUp(with event: NSEvent) {
+        if let shapeGesture {
+            let result = shapeGesture.annotation(at: point(event))
+            self.shapeGesture = nil
+            shapePreview = nil
+            if result.rect != shapeGesture.original.rect {
+                checkpoint()
+                state.annotations[shapeGesture.index] = result
+            }
+            update()
+            NSCursor.arrow.set()
+            updateShapeCursor(at: event.locationInWindow)
+            return
+        }
         if textTransform != nil { updateTextTransform(at: point(event)); endTextTransform(); return }
         if let movingText, let selectedText {
             let result = state.annotations[selectedText]
@@ -268,15 +437,18 @@ struct EditState {
         guard let a = drag else { return }; drag = nil
         let final = Annotation(tool: a.tool, start: a.start, end: point(event), color: a.color, lineWidth: a.lineWidth)
         apply(final)
+        if tool.isShape { updateShapeCursor(at: event.locationInWindow) }
     }
     func apply(_ final: Annotation) {
         if final.tool == .crop {
+            clearShapeSelection()
             if let cropRequested { if !cropRequested(final.rect.integral) { update() }; return }
             if final.rect.width >= 8, final.rect.height >= 8, let flattened = render(state), let cropped = flattened.cropping(to: final.rect.integral) {
                 checkpoint(); state = EditState(image: cropped); layoutImage()
             }
         } else if final.tool == .text || hypot(final.end.x - final.start.x, final.end.y - final.start.y) >= 4 {
             checkpoint(); state.annotations.append(final)
+            if final.tool.isShape { selectedShape = state.annotations.indices.last }
         }
         update()
     }
@@ -325,6 +497,7 @@ struct EditState {
     }
     func reframe(image: CGImage, region: CGRect, scale: CGFloat, remember: Bool) {
         guard let previous = state.captureRegion else { return }
+        clearShapeSelection()
         if remember { checkpoint() }
         let delta = CGPoint(x: (previous.minX - region.minX) * scale, y: (region.maxY - previous.maxY) * scale)
         state.annotations = state.annotations.map { annotation in
@@ -344,8 +517,8 @@ struct EditState {
         future.removeAll()
     }
     private func update() { needsDisplay = true; changed?() }
-    @objc func undo(_ sender: Any?) { guard let previous = history.popLast() else { return }; future.append(state); state = previous; selectedText = nil; layoutImage(); update() }
-    @objc func redo(_ sender: Any?) { guard let next = future.popLast() else { return }; history.append(state); state = next; selectedText = nil; layoutImage(); update() }
+    @objc func undo(_ sender: Any?) { guard let previous = history.popLast() else { return }; clearShapeSelection(); future.append(state); state = previous; selectedText = nil; layoutImage(); update() }
+    @objc func redo(_ sender: Any?) { guard let next = future.popLast() else { return }; clearShapeSelection(); history.append(state); state = next; selectedText = nil; layoutImage(); update() }
     @objc func copy(_ sender: Any?) { _ = copyImage() }
     @discardableResult func copyImage() -> Bool {
         commitText()
@@ -446,6 +619,7 @@ final class EditorToolbarPanel: NSPanel {
         toolbar = EditorToolbarPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "Screenshot · 原位标注"
+        window.acceptsMouseMovedEvents = true
         window.isReleasedWhenClosed = false; window.level = .screenSaver
         window.backgroundColor = .clear; window.isOpaque = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
