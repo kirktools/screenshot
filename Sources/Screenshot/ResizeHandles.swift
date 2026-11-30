@@ -66,6 +66,14 @@ final class ResizeHandles: NSView {
     }
     private static let northwest = diagonal(rising: false)
     private static let northeast = diagonal(rising: true)
+    static func cursor(for edges: CaptureEdges) -> NSCursor {
+        switch CaptureResizeGeometry.cursor(for: edges) {
+        case .horizontal: return .resizeLeftRight
+        case .vertical: return .resizeUpDown
+        case .northWestSouthEast: return northwest
+        case .northEastSouthWest: return northeast
+        }
+    }
     override func resetCursorRects() {
         guard enabled else { return }
         let t = min(CGFloat(7), min(bounds.width, bounds.height) / 2)
@@ -79,8 +87,7 @@ final class ResizeHandles: NSView {
             for y in [CGFloat(0), bounds.height - t] {
                 let rect = CGRect(x: x, y: y, width: t, height: t)
                 let edges = CaptureResizeGeometry.edges(at: CGPoint(x: rect.midX, y: rect.midY), in: bounds)
-                let cursor = CaptureResizeGeometry.cursor(for: edges) == .northWestSouthEast ? Self.northwest : Self.northeast
-                addCursorRect(rect, cursor: cursor)
+                addCursorRect(rect, cursor: Self.cursor(for: edges))
             }
         }
     }

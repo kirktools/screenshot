@@ -394,6 +394,21 @@ import StitchCore
         try require(canvas.state.annotations.count == 1 && resized.rect == CGRect(x: 40, y: 60, width: 90, height: 105),
                     "缩放形状未固定对角或未使用松开位置")
         try require(resized.tool == tool && resized.color == .blue && resized.lineWidth == 8, "缩放修改了形状样式")
+        let edgeDrags: [(start: CGPoint, end: CGPoint, expected: CGRect)] = [
+            (CGPoint(x: 85, y: 60), CGPoint(x: 100, y: 50), CGRect(x: 40, y: 50, width: 90, height: 115)),
+            (CGPoint(x: 85, y: 165), CGPoint(x: 100, y: 180), CGRect(x: 40, y: 50, width: 90, height: 130)),
+            (CGPoint(x: 40, y: 115), CGPoint(x: 30, y: 130), CGRect(x: 30, y: 50, width: 100, height: 130)),
+            (CGPoint(x: 130, y: 115), CGPoint(x: 145, y: 130), CGRect(x: 30, y: 50, width: 115, height: 130)),
+        ]
+        for (start, end, expected) in edgeDrags {
+            canvas.mouseDown(with: event(.leftMouseDown, x: start.x, y: start.y))
+            canvas.mouseDragged(with: event(.leftMouseDragged, x: end.x, y: end.y))
+            canvas.mouseUp(with: event(.leftMouseUp, x: end.x, y: end.y))
+            try require(canvas.state.annotations.count == 1 && canvas.state.annotations[0].rect == expected,
+                        "边中点缩放应只调整所拖动的边")
+        }
+        for _ in edgeDrags { canvas.undo(nil) }
+        try require(canvas.state.annotations[0].rect == resized.rect, "撤销未还原四次单边缩放")
         canvas.undo(nil)
         try require(canvas.state.annotations[0].rect == moved, "一次撤销应还原整个缩放手势")
         canvas.undo(nil)

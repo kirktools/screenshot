@@ -70,19 +70,23 @@ private struct ShapeEditGesture {
     let index: Int
     let original: Annotation
     let pointer: CGPoint
-    let corner: CGPoint?
+    let edges: CaptureEdges
+
+    @MainActor func cursor(dragging: Bool) -> NSCursor {
+        if !edges.isEmpty { return ResizeHandles.cursor(for: edges) }
+        return dragging ? .closedHand : .openHand
+    }
 
     func annotation(at point: CGPoint) -> Annotation {
         let rect = original.rect
         let dx = point.x - pointer.x, dy = point.y - pointer.y
         var result = original
-        if let corner {
-            let left = corner.x == rect.minX, top = corner.y == rect.minY
-            let anchor = CGPoint(x: left ? rect.maxX : rect.minX, y: top ? rect.maxY : rect.minY)
+        if !edges.isEmpty {
             let minWidth = min(4, rect.width), minHeight = min(4, rect.height)
-            result.start = anchor
-            result.end = CGPoint(x: left ? min(anchor.x - minWidth, corner.x + dx) : max(anchor.x + minWidth, corner.x + dx),
-                                 y: top ? min(anchor.y - minHeight, corner.y + dy) : max(anchor.y + minHeight, corner.y + dy))
+            result.start = CGPoint(x: edges.contains(.left) ? min(rect.maxX - minWidth, rect.minX + dx) : rect.minX,
+                                   y: edges.contains(.top) ? min(rect.maxY - minHeight, rect.minY + dy) : rect.minY)
+            result.end = CGPoint(x: edges.contains(.right) ? max(rect.minX + minWidth, rect.maxX + dx) : rect.maxX,
+                                 y: edges.contains(.bottom) ? max(rect.minY + minHeight, rect.maxY + dy) : rect.maxY)
         } else {
             result.start = CGPoint(x: original.start.x + dx, y: original.start.y + dy)
             result.end = CGPoint(x: original.end.x + dx, y: original.end.y + dy)
@@ -90,9 +94,15 @@ private struct ShapeEditGesture {
         return result
     }
 
-    static func corners(of rect: CGRect) -> [CGPoint] {
-        [CGPoint(x: rect.minX, y: rect.minY), CGPoint(x: rect.maxX, y: rect.minY),
-         CGPoint(x: rect.minX, y: rect.maxY), CGPoint(x: rect.maxX, y: rect.maxY)]
+    static func handles(in rect: CGRect) -> [(point: CGPoint, edges: CaptureEdges)] {
+        [(CGPoint(x: rect.minX, y: rect.minY), [.left, .top]),
+         (CGPoint(x: rect.maxX, y: rect.minY), [.right, .top]),
+         (CGPoint(x: rect.minX, y: rect.maxY), [.left, .bottom]),
+         (CGPoint(x: rect.maxX, y: rect.maxY), [.right, .bottom]),
+         (CGPoint(x: rect.midX, y: rect.minY), .top),
+         (CGPoint(x: rect.midX, y: rect.maxY), .bottom),
+         (CGPoint(x: rect.minX, y: rect.midY), .left),
+         (CGPoint(x: rect.maxX, y: rect.midY), .right)]
     }
 }
 
@@ -144,11 +154,13 @@ private struct ShapeEditGesture {
     var tool: EditTool = .rectangle {
         didSet {
             if !tool.isShape { clearShapeSelection() }
+            if let window { updateShapeCursor(at: window.mouseLocationOutsideOfEventStream) }
         }
     }
     private var selectedShape: Int?
     private var shapeGesture: ShapeEditGesture?
     private var shapePreview: Annotation?
+    private var shapeTrackingArea: NSTrackingArea?
     var selectedColor: AnnotationColor = .red
     var strokeWidth: CGFloat = 3
     private var newTextFontSize: CGFloat = 28
@@ -180,6 +192,32 @@ private struct ShapeEditGesture {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let shapeTrackingArea { removeTrackingArea(shapeTrackingArea) }
+        let tracking = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
+                                      owner: self, userInfo: nil)
+        addTrackingArea(tracking)
+        shapeTrackingArea = tracking
+    }
+    override func mouseMoved(with event: NSEvent) { updateShapeCursor(at: event.locationInWindow) }
+    override func mouseEntered(with event: NSEvent) { updateShapeCursor(at: event.locationInWindow) }
+    override func cursorUpdate(with event: NSEvent) { updateShapeCursor(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) {
+        if tool.isShape && shapeGesture == nil { NSCursor.arrow.set() }
+    }
+
+    private func updateShapeCursor(at location: CGPoint) {
+        // 截图区边缘的调整视图优先处理自己的光标。
+        guard window?.contentView?.hitTest(location) === self else { return }
+        if let shapeGesture {
+            shapeGesture.cursor(dragging: true).set()
+        } else if tool.isShape, drag == nil, let edit = shapeEdit(at: imagePoint(location)) {
+            edit.cursor(dragging: false).set()
+        } else {
+            NSCursor.arrow.set()
+        }
+    }
     func layoutImage() {
         zoom = min(maximumZoom, preferredWidth / CGFloat(state.image.width))
         setFrameSize(CGSize(width: CGFloat(state.image.width) * zoom, height: CGFloat(state.image.height) * zoom))
@@ -220,8 +258,8 @@ private struct ShapeEditGesture {
         border.stroke()
 
         NSColor.white.setFill()
-        for corner in ShapeEditGesture.corners(of: rect) {
-            let handle = NSBezierPath(rect: CGRect(x: corner.x - 4 / zoom, y: corner.y - 4 / zoom,
+        for (point, _) in ShapeEditGesture.handles(in: rect) {
+            let handle = NSBezierPath(rect: CGRect(x: point.x - 4 / zoom, y: point.y - 4 / zoom,
                                                    width: 8 / zoom, height: 8 / zoom))
             handle.lineWidth = 1 / zoom
             handle.fill()
@@ -234,19 +272,20 @@ private struct ShapeEditGesture {
         shapePreview = nil
         needsDisplay = true
     }
-    private func beginShapeEdit(at point: CGPoint) -> Bool {
+    private func shapeEdit(at point: CGPoint) -> ShapeEditGesture? {
         if let selectedShape, state.annotations.indices.contains(selectedShape) {
             let shape = state.annotations[selectedShape]
-            let corners = ShapeEditGesture.corners(of: shape.rect)
-            let nearest = corners.min { hypot($0.x - point.x, $0.y - point.y) < hypot($1.x - point.x, $1.y - point.y) }
+            let handles = ShapeEditGesture.handles(in: shape.rect)
+            let nearest = handles.min {
+                hypot($0.point.x - point.x, $0.point.y - point.y) < hypot($1.point.x - point.x, $1.point.y - point.y)
+            }
             let hitRadius = min(8 / zoom, hypot(shape.rect.width, shape.rect.height) / 3)
-            if let nearest, hypot(nearest.x - point.x, nearest.y - point.y) <= hitRadius {
-                shapeGesture = ShapeEditGesture(index: selectedShape, original: shape, pointer: point, corner: nearest)
-                return true
+            if let nearest, hypot(nearest.point.x - point.x, nearest.point.y - point.y) <= hitRadius {
+                return ShapeEditGesture(index: selectedShape, original: shape, pointer: point, edges: nearest.edges)
             }
         }
 
-        selectedShape = state.annotations.indices.reversed().first { index in
+        let index = state.annotations.indices.reversed().first { index in
             let shape = state.annotations[index]
             guard shape.tool.isShape else { return false }
             let path = shape.tool == .ellipse
@@ -256,10 +295,8 @@ private struct ShapeEditGesture {
             return (index == selectedShape && path.contains(point))
                 || path.copy(strokingWithWidth: lineWidth + 10 / zoom, lineCap: .round, lineJoin: .miter, miterLimit: 10).contains(point)
         }
-        needsDisplay = true
-        guard let selectedShape else { return false }
-        shapeGesture = ShapeEditGesture(index: selectedShape, original: state.annotations[selectedShape], pointer: point, corner: nil)
-        return true
+        guard let index else { return nil }
+        return ShapeEditGesture(index: index, original: state.annotations[index], pointer: point, edges: [])
     }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 53 {
@@ -267,6 +304,7 @@ private struct ShapeEditGesture {
                 shapeGesture = nil
                 shapePreview = nil
                 needsDisplay = true
+                if let window { updateShapeCursor(at: window.mouseLocationOutsideOfEventStream) }
             } else if textTransform != nil { endTextTransform(cancel: true) }
             else { cancelRequested?() }
         }
@@ -274,7 +312,10 @@ private struct ShapeEditGesture {
         else { super.keyDown(with: event) }
     }
     private func point(_ event: NSEvent) -> CGPoint {
-        let p = convert(event.locationInWindow, from: nil)
+        imagePoint(event.locationInWindow)
+    }
+    private func imagePoint(_ location: CGPoint) -> CGPoint {
+        let p = convert(location, from: nil)
         return CGPoint(x: min(max(0, p.x / zoom), CGFloat(state.image.width)), y: min(max(0, p.y / zoom), CGFloat(state.image.height)))
     }
     override func mouseDown(with event: NSEvent) {
@@ -300,7 +341,15 @@ private struct ShapeEditGesture {
             field.target = self; field.action = #selector(finishText)
             textField = field; addSubview(field); window?.makeFirstResponder(field)
         } else {
-            if tool.isShape && beginShapeEdit(at: p) { return }
+            if tool.isShape {
+                shapeGesture = shapeEdit(at: p)
+                selectedShape = shapeGesture?.index
+                needsDisplay = true
+                if let shapeGesture {
+                    shapeGesture.cursor(dragging: true).set()
+                    return
+                }
+            }
             drag = Annotation(tool: tool, start: p, end: p, color: selectedColor, lineWidth: strokeWidth / zoom)
         }
     }
@@ -351,6 +400,7 @@ private struct ShapeEditGesture {
     override func mouseDragged(with event: NSEvent) {
         if let shapeGesture {
             shapePreview = shapeGesture.annotation(at: point(event))
+            shapeGesture.cursor(dragging: true).set()
             needsDisplay = true
             return
         }
@@ -372,6 +422,8 @@ private struct ShapeEditGesture {
                 state.annotations[shapeGesture.index] = result
             }
             update()
+            NSCursor.arrow.set()
+            updateShapeCursor(at: event.locationInWindow)
             return
         }
         if textTransform != nil { updateTextTransform(at: point(event)); endTextTransform(); return }
@@ -385,6 +437,7 @@ private struct ShapeEditGesture {
         guard let a = drag else { return }; drag = nil
         let final = Annotation(tool: a.tool, start: a.start, end: point(event), color: a.color, lineWidth: a.lineWidth)
         apply(final)
+        if tool.isShape { updateShapeCursor(at: event.locationInWindow) }
     }
     func apply(_ final: Annotation) {
         if final.tool == .crop {
@@ -566,6 +619,7 @@ final class EditorToolbarPanel: NSPanel {
         toolbar = EditorToolbarPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         super.init(window: window)
         window.title = "Screenshot · 原位标注"
+        window.acceptsMouseMovedEvents = true
         window.isReleasedWhenClosed = false; window.level = .screenSaver
         window.backgroundColor = .clear; window.isOpaque = false
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
