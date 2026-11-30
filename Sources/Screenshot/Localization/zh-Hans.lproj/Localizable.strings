@@ -2,6 +2,9 @@
 "capture.normal" = "区域截图";
 "capture.scroll" = "滚动长截图";
 "settings" = "设置…";
+"settings.launch_at_login" = "开机自启（登录后）";
+"settings.login_item_approval" = "前往系统设置授权…";
+"settings.login_item_error" = "无法更改开机自启设置。";
 "quit" = "退出";
 
 "capture_text.extract" = "提取文字";

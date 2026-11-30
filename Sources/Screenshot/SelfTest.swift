@@ -3,6 +3,7 @@ import Carbon
 import KirkLogging
 import KirkTranslation
 import KirkTranslationUI
+import ServiceManagement
 import SwiftUI
 import StitchCore
 
@@ -249,6 +250,18 @@ import StitchCore
     NSApp.sendAction(settings.action!, to: settings.target, from: settings)
     guard let window = NSApp.windows.first(where: { $0.title == "\(ApplicationFlavor.name) · 设置" }), window.isVisible else { throw CaptureError.message("设置菜单不能打开窗口") }
     guard NSApp.mainMenu?.items.first?.submenu?.items.contains(where: { $0.keyEquivalent == "," && $0.target as? AppDelegate === delegate }) == true else { throw CaptureError.message("缺少标准设置快捷键") }
+    func launchAtLoginButton(in view: NSView) -> NSButton? {
+        if let button = view as? NSButton, button.title == localized("settings.launch_at_login") {
+            return button
+        }
+        return view.subviews.lazy.compactMap { launchAtLoginButton(in: $0) }.first
+    }
+    let loginStatus = SMAppService.mainApp.status
+    let expectedState: NSControl.StateValue = loginStatus == .enabled || loginStatus == .requiresApproval ? .on : .off
+    guard let launchAtLogin = window.contentView.flatMap({ launchAtLoginButton(in: $0) }),
+          launchAtLogin.isEnabled, launchAtLogin.state == expectedState else {
+        throw CaptureError.message("开机自启开关不可用或未反映系统登录项状态")
+    }
     window.close()
     delegate.permissionAccess = ScreenPermissionAccess(isAuthorized: { false }, request: { false }, openSettings: {}, wasRequested: { true }, recordRequest: {})
     delegate.schedulePermissionRequest = { $0() }
@@ -261,7 +274,7 @@ import StitchCore
     NSApp.sendAction(settings.action!, to: settings.target, from: settings)
     guard window.isVisible, NSApp.windows.filter({ $0.title == window.title }).count == 1 else { throw CaptureError.message("不能重复从菜单打开唯一设置窗口") }
     window.close()
-    print("Quiet startup/reopen, menu settings, command-comma and permission hint verified")
+    print("Quiet startup/reopen, menu settings, launch at login, command-comma and permission hint verified")
 }
 
 /// 仅渲染本应用控件与生成内容，供文档使用；不读取桌面或私人聊天。

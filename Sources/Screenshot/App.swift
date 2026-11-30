@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import KirkLogging
+import ServiceManagement
 import UniformTypeIdentifiers
 
 enum ApplicationFlavor {
@@ -101,6 +102,8 @@ struct ScreenPermissionAccess {
     private var requestedPermissionThisProcess = false
     private var hasRequestedPermission: Bool { requestedPermissionThisProcess || permissionAccess.wasRequested() }
     private weak var permissionButton: NSButton?
+    private weak var launchAtLoginButton: NSButton?
+    private weak var loginItemApprovalButton: NSButton?
     private var permissionStatusLabel: NSTextField?
     private var hotkeyStatusLabel: NSTextField?
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -529,6 +532,14 @@ struct ScreenPermissionAccess {
             }
             let row = NSStackView(views: [label, recorder]); row.spacing = 24; views.append(row)
         }
+        let launchAtLogin = NSButton(checkboxWithTitle: localized("settings.launch_at_login"), target: self, action: #selector(toggleLaunchAtLogin(_:)))
+        let loginItemApproval = NSButton(title: localized("settings.login_item_approval"), target: self, action: #selector(openLoginItems))
+        let startupActions = NSStackView(views: [launchAtLogin, loginItemApproval])
+        startupActions.alignment = .centerY
+        startupActions.spacing = 12
+        launchAtLoginButton = launchAtLogin
+        loginItemApprovalButton = loginItemApproval
+        views.append(startupActions)
         let permissions = NSButton(title: "检查 / 申请屏幕录制权限…", target: self, action: #selector(permissionGuide))
         permissionButton = permissions
         let privacy = NSButton(title: "打开系统录屏设置", target: self, action: #selector(openPrivacy))
@@ -571,6 +582,33 @@ struct ScreenPermissionAccess {
         NSLayoutConstraint.activate([stack.leadingAnchor.constraint(equalTo: window.contentView!.leadingAnchor, constant: 24), stack.trailingAnchor.constraint(equalTo: window.contentView!.trailingAnchor, constant: -24), stack.topAnchor.constraint(equalTo: window.contentView!.topAnchor, constant: 24), help.widthAnchor.constraint(equalTo: stack.widthAnchor), diagnosticHelp.widthAnchor.constraint(equalTo: stack.widthAnchor), status.widthAnchor.constraint(equalTo: stack.widthAnchor), hotkeyStatus.widthAnchor.constraint(equalTo: stack.widthAnchor)])
         settings = window; refreshSettingsStatus(); NSApp.activate(ignoringOtherApps: true); window.makeKeyAndOrderFront(nil)
     }
+    @objc private func openLoginItems() { SMAppService.openSystemSettingsLoginItems() }
+
+    @objc private func toggleLaunchAtLogin(_ sender: NSButton) {
+        let service = SMAppService.mainApp
+        let enabled = sender.state == .on
+        do {
+            if enabled { try service.register() }
+            else { try service.unregister() }
+            refreshLoginItemStatus(service.status)
+        } catch {
+            let status = service.status
+            refreshLoginItemStatus(status)
+            let reachedRequestedState = enabled
+                ? status == .enabled || status == .requiresApproval
+                : status == .notRegistered
+            if !reachedRequestedState {
+                showError(CaptureError.message(localized("settings.login_item_error") + "\n" + error.localizedDescription))
+            }
+        }
+    }
+
+    private func refreshLoginItemStatus(_ status: SMAppService.Status) {
+        // 首次注册前系统也可能返回 notFound，此时仍允许用户尝试注册。
+        launchAtLoginButton?.state = status == .enabled || status == .requiresApproval ? .on : .off
+        loginItemApprovalButton?.isHidden = status != .requiresApproval
+    }
+
     @objc private func toggleScrollShortcut(_ sender: NSButton) {
         UserDefaults.standard.set(sender.state == .on, forKey: "hotkeys.scroll.enabled")
         scrollRecorder?.isEnabled = scrollShortcutEnabled
@@ -630,6 +668,7 @@ struct ScreenPermissionAccess {
         }
     }
     private func refreshSettingsStatus() {
+        if launchAtLoginButton != nil { refreshLoginItemStatus(SMAppService.mainApp.status) }
         let authorized = permissionAccess.isAuthorized()
         permissionButton?.isEnabled = !permissionRequestPending && !authorized
         permissionButton?.title = permissionRequestPending ? "正在申请…" : (authorized ? "录屏权限已开启" : (hasRequestedPermission ? "重新申请录屏权限" : "申请录屏权限"))

@@ -2,6 +2,9 @@
 "capture.normal" = "Capture Region";
 "capture.scroll" = "Scrolling Capture";
 "settings" = "Settings…";
+"settings.launch_at_login" = "Launch at Login";
+"settings.login_item_approval" = "Allow in System Settings…";
+"settings.login_item_error" = "Couldn’t change the launch at login setting.";
 "quit" = "Quit";
 
 "capture_text.extract" = "Extract Text";
