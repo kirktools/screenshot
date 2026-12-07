@@ -81,3 +81,22 @@
 "capture_image.vision_model" = "Choose a model that accepts images when using your own API key.";
 "capture_image.settings" = "AI Service Settings";
 "capture_image.chatgpt_help" = "Use your ChatGPT plan allowance. The selected screenshot is sent only when you click Send Screenshot and Analyze.";
+"capture_image.agy_help" = "Use your signed-in Gemini subscription via the local Antigravity CLI (agy). Clicking Send Screenshot and Analyze writes the selection to a temporary file for local agy to read and removes it immediately afterward.";
+"capture_image.analyzing" = "Analyzing screenshot…";
+
+"capture_text.ai_agy" = "Local agy";
+"capture_text.ai_agy_help" = "Use your signed-in Gemini subscription via the local Antigravity CLI (agy). Text is sent only when you click AI Translate.";
+"capture_text.ai_agy_cold_start_notice" = "Note: Each agy CLI invocation cold-starts the local language service (~15–20s). For near-instant responses, use Own API Key with the Gemini API instead.";
+"capture_text.ai_agy_cold_start_short" = "~15–20s cold start";
+"capture_text.ai_agy_starting" = "Starting local agy CLI (~15–20s cold start)…";
+"capture_text.ai_agy_status" = "Detected agy";
+"capture_text.ai_agy_path" = "agy path (leave blank to auto-detect)";
+"capture_text.ai_agy_auto_model" = "Auto (Low Effort)";
+"capture_text.ai_agy_use_auto" = "Use Auto Model";
+"capture_text.ai_agy_loading_models" = "Loading available models from agy…";
+"capture_text.ai_agy_not_found" = "Local agy CLI was not found. Install it or enter its full path in settings.";
+"capture_text.ai_agy_launch_failed" = "Could not launch the local agy CLI.";
+"capture_text.ai_agy_signin_required" = "Local agy CLI is not signed in. Run agy in Terminal to sign in first.";
+"capture_text.ai_agy_usage_limit" = "Antigravity / Gemini subscription usage limit reached.";
+"capture_text.ai_agy_invalid_response" = "Local agy CLI did not return a usable result. Try again later.";
+"capture_text.ai_agy_exit_error" = "Local agy CLI failed (exit code %d).";

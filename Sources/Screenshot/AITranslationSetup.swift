@@ -3,23 +3,26 @@ import KirkTranslation
 import SwiftUI
 
 enum AITranslationProvider: String {
-    case chatGPT, apiKey
+    case chatGPT, antigravity, apiKey
 }
 
 @MainActor private final class AITranslationSetupState: ObservableObject {
-    enum Action: Equatable { case signIn, switchAccount, signOut, loadModels }
+    enum Action: Equatable { case signIn, switchAccount, signOut, loadModels, loadAgyModels }
 
     @Published var baseURL = CaptureTranslationSettings.baseURL
     @Published var model = CaptureTranslationSettings.model
+    @Published var agyPath = CaptureTranslationSettings.agyPath
     @Published var key = ""
     @Published var error = ""
     @Published var action: Action?
     @Published var models: [ChatGPTPlan.Model] = []
+    @Published var agyModels: [AntigravityCLI.Model] = []
 }
 
 struct AITranslationSetup: View {
     @Binding var provider: AITranslationProvider
     @Binding var chatModel: String
+    @Binding var agyModel: String
     var forImageAnalysis = false
     let close: () -> Void
     @StateObject private var state = AITranslationSetupState()
@@ -36,18 +39,23 @@ struct AITranslationSetup: View {
             }
             Picker(localized("capture_text.ai_service"), selection: $provider) {
                 Text("ChatGPT Plus / Pro").tag(AITranslationProvider.chatGPT)
+                Text(localized("capture_text.ai_agy")).tag(AITranslationProvider.antigravity)
                 Text(localized("capture_text.ai_byok")).tag(AITranslationProvider.apiKey)
             }
             .pickerStyle(.segmented)
-            .disabled(state.action != nil && state.action != .loadModels)
+            .disabled(state.action != nil && state.action != .loadModels && state.action != .loadAgyModels)
             .onChange(of: provider) { _, _ in
-                if state.action == .loadModels { state.action = nil }
+                if state.action == .loadModels || state.action == .loadAgyModels { state.action = nil }
                 state.key = ""
                 state.error = ""
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 10) {
-                    if provider == .chatGPT { chatSettings } else { keySettings }
+                    switch provider {
+                    case .chatGPT: chatSettings
+                    case .antigravity: agySettings
+                    case .apiKey: keySettings
+                    }
                     if !state.error.isEmpty {
                         Text(state.error).font(.callout).foregroundStyle(.secondary).textSelection(.enabled)
                     }
@@ -77,6 +85,15 @@ struct AITranslationSetup: View {
                     if chatModel == ChatGPTPlan.defaultTranslationModel ||
                         (!chatModel.isEmpty && !available.contains(where: { $0.slug == chatModel })) {
                         chatModel = ""
+                    }
+                    if available.isEmpty { state.error = localized("capture_text.ai_no_models") }
+                case .loadAgyModels:
+                    let cli = try AntigravityCLI(executablePath: state.agyPath)
+                    let available = try await cli.models()
+                    try Task.checkCancellation()
+                    state.agyModels = available
+                    if !agyModel.isEmpty && !available.contains(where: { $0.slug == agyModel }) {
+                        agyModel = ""
                     }
                     if available.isEmpty { state.error = localized("capture_text.ai_no_models") }
                 case .signOut:
@@ -185,6 +202,60 @@ struct AITranslationSetup: View {
         }
     }
 
+    private var agySettings: some View {
+        let resolved = AntigravityCLI.resolveExecutable(explicitPath: state.agyPath)
+        return VStack(alignment: .leading, spacing: 10) {
+            Text(localized(forImageAnalysis ? "capture_image.agy_help" : "capture_text.ai_agy_help"))
+                .foregroundStyle(.secondary)
+            Text(localized("capture_text.ai_agy_cold_start_notice"))
+                .font(.callout)
+                .foregroundStyle(.orange)
+            if let resolved {
+                LabeledContent(localized("capture_text.ai_agy_status"), value: resolved.path)
+                    .font(.callout)
+            } else {
+                Text(localized("capture_text.ai_agy_not_found"))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            HStack {
+                TextField(localized("capture_text.ai_agy_path"), text: $state.agyPath)
+                    .textFieldStyle(.roundedBorder)
+                Button(localized("capture_text.cloud_save")) {
+                    state.error = ""
+                    do {
+                        try CaptureTranslationSettings.saveAgyPath(state.agyPath)
+                        state.agyPath = CaptureTranslationSettings.agyPath
+                    } catch {
+                        state.error = Self.message(for: error)
+                    }
+                }
+            }
+            if state.action == .loadAgyModels {
+                ProgressView(localized("capture_text.ai_agy_loading_models")).controlSize(.small)
+                Button(localized("capture_text.ai_cancel_model_load")) { state.action = nil }
+            } else {
+                if !state.agyModels.isEmpty {
+                    Picker(localized("capture_text.cloud_model"), selection: $agyModel) {
+                        Text(localized("capture_text.ai_agy_auto_model")).tag("")
+                        ForEach(state.agyModels) { Text($0.displayName).tag($0.slug) }
+                    }
+                    .fixedSize()
+                } else {
+                    LabeledContent(localized("capture_text.cloud_model"),
+                                   value: agyModel.isEmpty ? localized("capture_text.ai_agy_auto_model") : agyModel)
+                }
+                HStack {
+                    if !agyModel.isEmpty {
+                        Button(localized("capture_text.ai_agy_use_auto")) { agyModel = "" }
+                    }
+                    Button(localized("capture_text.ai_refresh_models")) { state.action = .loadAgyModels }
+                        .disabled(resolved == nil)
+                }
+            }
+        }
+    }
+
     private var keySettings: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(localized(forImageAnalysis ? "capture_image.vision_model" : "capture_text.cloud_disclosure")).foregroundStyle(.secondary)
@@ -227,6 +298,16 @@ struct AITranslationSetup: View {
             case .invalidConfiguration: code = "invalid_configuration"
             case .inputTooLong: code = "input_too_long"
             }
+        case let failure as AntigravityCLI.Failure:
+            switch failure {
+            case .executableNotFound: code = "agy_not_found"
+            case .launchFailed: code = "agy_launch_failed"
+            case .signInRequired: code = "sign_in_required"
+            case .usageLimit: code = "usage_limit"
+            case .timedOut: code = "network_timeout"
+            case .invalidResponse: code = "invalid_response"
+            case .executionFailed: code = "agy_execution_failed"
+            }
         case let network as URLError:
             code = network.code == .timedOut ? "network_timeout" : "network_error"
         default:
@@ -255,6 +336,20 @@ struct AITranslationSetup: View {
 
     static func message(for error: Error) -> String {
         if (error as? URLError)?.code == .timedOut { return localized("capture_text.ai_timeout") }
+        if let agyError = error as? AntigravityCLI.Failure {
+            switch agyError {
+            case .executableNotFound: return localized("capture_text.ai_agy_not_found")
+            case .launchFailed(let detail):
+                return detail.isEmpty ? localized("capture_text.ai_agy_launch_failed") : detail
+            case .signInRequired: return localized("capture_text.ai_agy_signin_required")
+            case .usageLimit: return localized("capture_text.ai_agy_usage_limit")
+            case .timedOut: return localized("capture_text.ai_timeout")
+            case .invalidResponse: return localized("capture_text.ai_agy_invalid_response")
+            case .executionFailed(let code, let detail):
+                if detail.isEmpty { return String(format: localized("capture_text.ai_agy_exit_error"), code) }
+                return detail
+            }
+        }
         let http = error as? ChatGPTPlan.HTTPFailure
         guard let failure = http?.reason ?? error as? ChatGPTPlan.Failure else { return error.localizedDescription }
         let suffix: String

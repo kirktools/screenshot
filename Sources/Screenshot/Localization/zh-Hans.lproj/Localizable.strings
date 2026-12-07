@@ -81,3 +81,22 @@
 "capture_image.vision_model" = "自带 API Key 时，请选择支持图片输入的模型。";
 "capture_image.settings" = "AI 服务设置";
 "capture_image.chatgpt_help" = "使用自己的 ChatGPT 套餐额度。点击「发送截图并分析」后才会发送当前选区。";
+"capture_image.agy_help" = "通过本机 Antigravity CLI (agy) 复用已登录的 Gemini 订阅额度。点击「发送截图并分析」后会将选区写入临时文件供本机 agy 读取，完成后立即清理。";
+"capture_image.analyzing" = "正在分析截图…";
+
+"capture_text.ai_agy" = "本机 agy";
+"capture_text.ai_agy_help" = "通过本机 Antigravity CLI (agy) 复用已登录的 Gemini 订阅额度。只有点击「AI 翻译」时才会调用。";
+"capture_text.ai_agy_cold_start_notice" = "提示：每次调用 agy CLI 需要冷启动语言服务，单次耗时通常约 15–20 秒；如需秒级响应，可改用「自带 API Key」直连 Gemini API。";
+"capture_text.ai_agy_cold_start_short" = "冷启动约 15–20 秒";
+"capture_text.ai_agy_starting" = "正在启动本机 agy CLI（冷启动约 15–20 秒）…";
+"capture_text.ai_agy_status" = "已检测到 agy";
+"capture_text.ai_agy_path" = "agy 路径（留空自动查找）";
+"capture_text.ai_agy_auto_model" = "自动（低思考强度）";
+"capture_text.ai_agy_use_auto" = "恢复自动模型";
+"capture_text.ai_agy_loading_models" = "正在通过 agy 获取可用模型…";
+"capture_text.ai_agy_not_found" = "未找到本机 agy CLI。请先安装或在设置中填写完整路径。";
+"capture_text.ai_agy_launch_failed" = "无法启动本机 agy CLI。";
+"capture_text.ai_agy_signin_required" = "本机 agy CLI 尚未登录，请先在终端运行 agy 完成登录。";
+"capture_text.ai_agy_usage_limit" = "已达到 Antigravity / Gemini 订阅用量上限。";
+"capture_text.ai_agy_invalid_response" = "本机 agy CLI 未返回可用结果，请稍后重试。";
+"capture_text.ai_agy_exit_error" = "本机 agy CLI 执行失败（退出码 %d）。";

@@ -60,6 +60,7 @@ final class CaptureTextPanel: NSPanel {
         case system
         case apiKey
         case chatGPT
+        case antigravity
     }
 
     struct TranslationInput: Identifiable {
@@ -99,6 +100,7 @@ struct CaptureTextView: View {
     @ObservedObject var model: CaptureTextModel
     @AppStorage("capture.translation.ai.provider") private var provider = CaptureTranslationSettings.initialProvider
     @AppStorage("capture.translation.chatgpt.model") private var chatModel = ""
+    @AppStorage("capture.translation.agy.model") private var agyModel = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -142,6 +144,7 @@ struct CaptureTextView: View {
     private var destination: String? {
         switch provider {
         case .chatGPT: return CaptureTranslationSettings.chatGPT.isSignedIn ? "ChatGPT" : nil
+        case .antigravity: return CaptureTranslationSettings.resolvedAgyExecutable != nil ? localized("capture_text.ai_agy") : nil
         case .apiKey:
             return (try? CloudTranslation(baseURL: CaptureTranslationSettings.baseURL,
                                           model: CaptureTranslationSettings.model))?.endpoint.host
@@ -151,7 +154,7 @@ struct CaptureTextView: View {
     private func translationControls(_ source: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.configuringAI {
-                AITranslationSetup(provider: $provider, chatModel: $chatModel) {
+                AITranslationSetup(provider: $provider, chatModel: $chatModel, agyModel: $agyModel) {
                     model.setConfiguringAI(false)
                 }
             } else {
@@ -185,7 +188,11 @@ struct CaptureTextView: View {
                             if destination == nil {
                                 model.setConfiguringAI(true)
                             } else {
-                                beginTranslation(provider == .chatGPT ? .chatGPT : .apiKey)
+                                switch provider {
+                                case .chatGPT: beginTranslation(.chatGPT)
+                                case .antigravity: beginTranslation(.antigravity)
+                                case .apiKey: beginTranslation(.apiKey)
+                                }
                             }
                         } label: {
                             Label(localized("capture_text.ai_translate"), systemImage: "sparkles")
@@ -208,6 +215,11 @@ struct CaptureTextView: View {
                             let name = chatModel.isEmpty || chatModel == ChatGPTPlan.defaultTranslationModel
                                 ? localized("capture_text.ai_luna_low") : chatModel
                             Text(name).lineLimit(1).truncationMode(.middle)
+                        } else if provider == .antigravity {
+                            let name = agyModel.isEmpty ? localized("capture_text.ai_agy_auto_model") : agyModel
+                            Text(name).lineLimit(1).truncationMode(.middle)
+                            Text("· " + localized("capture_text.ai_agy_cold_start_short"))
+                                .foregroundStyle(.orange)
                         }
                     }
                     .font(.caption).foregroundStyle(.secondary)
@@ -236,7 +248,7 @@ struct CaptureTextView: View {
 
     private var resultTitle: String {
         switch model.resultEngine {
-        case .chatGPT, .apiKey: return "capture_text.ai_result"
+        case .chatGPT, .antigravity, .apiKey: return "capture_text.ai_result"
         case .system: return "capture_text.local_result"
         case nil: return "capture_text.result"
         }
@@ -246,8 +258,13 @@ struct CaptureTextView: View {
         let anchor = Color.clear.frame(width: 1, height: 1).accessibilityHidden(true)
         if input.engine != .system {
             anchor.task(id: input.id) {
-                let timing = CaptureTiming(source: input.engine == .chatGPT
-                                           ? "translation.chatgpt" : "translation.api_key")
+                let timingSource: StaticString
+                switch input.engine {
+                case .chatGPT: timingSource = "translation.chatgpt"
+                case .antigravity: timingSource = "translation.agy"
+                case .apiKey, .system: timingSource = "translation.api_key"
+                }
+                let timing = CaptureTiming(source: timingSource)
                 do {
                     let segmented = SegmentedTranslation(source: source, target: input.target)
                     let result: String
@@ -275,6 +292,29 @@ struct CaptureTextView: View {
                                 if trace.proxy { network.mark("network.proxy") }
                                 if trace.reused { network.mark("network.reused") }
                                 network.finish("measured")
+                            }
+                        )
+                    } else if input.engine == .antigravity {
+                        var receivedText = false
+                        let cli = try CaptureTranslationSettings.antigravityCLI()
+                        result = try await cli.translate(
+                            segmented.source, target: input.target, model: agyModel, segmentMarker: segmented.marker,
+                            onReady: {
+                                timing.mark("session.ready")
+                                Task { @MainActor in
+                                    guard model.input?.id == input.id else { return }
+                                    model.status = localized("capture_text.translating")
+                                }
+                            },
+                            onText: { text in
+                                if !receivedText {
+                                    timing.mark("response.first_text")
+                                    receivedText = true
+                                }
+                                Task { @MainActor in
+                                    guard model.input?.id == input.id else { return }
+                                    model.partialTranslation = segmented.render(text, streaming: true).text
+                                }
                             }
                         )
                     } else {
@@ -335,7 +375,11 @@ struct CaptureTextView: View {
     }
 
     private func beginTranslation(_ engine: CaptureTextModel.Engine) {
-        model.status = localized(engine == .system ? "capture_text.checking_languages" : "capture_text.cloud_wait")
+        switch engine {
+        case .system: model.status = localized("capture_text.checking_languages")
+        case .antigravity: model.status = localized("capture_text.ai_agy_starting")
+        case .chatGPT, .apiKey: model.status = localized("capture_text.cloud_wait")
+        }
         model.input = CaptureTextModel.TranslationInput(target: model.target, engine: engine)
     }
 }

@@ -5,6 +5,7 @@ import Security
 enum CaptureTranslationSettings {
     private static let urlKey = "capture.translation.cloud.baseURL"
     private static let modelKey = "capture.translation.cloud.model"
+    private static let agyPathKey = "capture.translation.agy.path"
     private static let service = (Bundle.main.bundleIdentifier ?? "com.kirktools.screenshot") + ".translation"
 
     @MainActor static let chatGPT = ChatGPTPlan(
@@ -14,6 +15,23 @@ enum CaptureTranslationSettings {
     static var initialProvider: AITranslationProvider { baseURL.isEmpty ? .chatGPT : .apiKey }
     static var baseURL: String { UserDefaults.standard.string(forKey: urlKey) ?? "" }
     static var model: String { UserDefaults.standard.string(forKey: modelKey) ?? "" }
+    static var agyPath: String { UserDefaults.standard.string(forKey: agyPathKey) ?? "" }
+
+    static var resolvedAgyExecutable: URL? {
+        AntigravityCLI.resolveExecutable(explicitPath: agyPath)
+    }
+
+    static func antigravityCLI() throws -> AntigravityCLI {
+        try AntigravityCLI(executablePath: agyPath)
+    }
+
+    static func saveAgyPath(_ path: String) throws {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.isEmpty || AntigravityCLI.resolveExecutable(explicitPath: trimmed) != nil else {
+            throw AntigravityCLI.Failure.executableNotFound
+        }
+        UserDefaults.standard.set(trimmed, forKey: agyPathKey)
+    }
 
     private static func query(for endpoint: URL) -> [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,

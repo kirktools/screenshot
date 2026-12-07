@@ -13,6 +13,7 @@ import SwiftUI
 
     @Published var question = ""
     @Published var request: Request?
+    @Published var status = ""
     @Published var answer = ""
     @Published var draft = ""
     @Published var error = ""
@@ -24,6 +25,7 @@ struct CaptureImageAnalysisView: View {
     @StateObject private var state = CaptureImageAnalysisState()
     @AppStorage("capture.translation.ai.provider") private var provider = CaptureTranslationSettings.initialProvider
     @AppStorage("capture.translation.chatgpt.model") private var chatModel = ""
+    @AppStorage("capture.translation.agy.model") private var agyModel = ""
 
     private var api: CloudTranslation? {
         try? CloudTranslation(baseURL: CaptureTranslationSettings.baseURL, model: CaptureTranslationSettings.model)
@@ -32,6 +34,7 @@ struct CaptureImageAnalysisView: View {
     private var destination: String? {
         switch provider {
         case .chatGPT: return CaptureTranslationSettings.chatGPT.isSignedIn ? "ChatGPT" : nil
+        case .antigravity: return CaptureTranslationSettings.resolvedAgyExecutable != nil ? localized("capture_text.ai_agy") : nil
         case .apiKey: return api?.endpoint.host
         }
     }
@@ -39,7 +42,7 @@ struct CaptureImageAnalysisView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             if model.configuringAI {
-                AITranslationSetup(provider: $provider, chatModel: $chatModel, forImageAnalysis: true) {
+                AITranslationSetup(provider: $provider, chatModel: $chatModel, agyModel: $agyModel, forImageAnalysis: true) {
                     model.setConfiguringAI(false)
                 }
             } else {
@@ -47,9 +50,15 @@ struct CaptureImageAnalysisView: View {
                     .resizable().scaledToFit()
                     .frame(maxWidth: .infinity, maxHeight: 115)
                     .accessibilityLabel(localized("capture_image.preview"))
-                Text(destination.map { String(format: localized("capture_image.disclosure"), $0) }
-                     ?? localized("capture_image.configure"))
-                    .font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 4) {
+                    Text(destination.map { String(format: localized("capture_image.disclosure"), $0) }
+                         ?? localized("capture_image.configure"))
+                    if destination != nil, provider == .antigravity {
+                        Text("· " + localized("capture_text.ai_agy_cold_start_short"))
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     TextField(localized("capture_image.question"), text: $state.question)
                         .textFieldStyle(.roundedBorder)
@@ -63,7 +72,9 @@ struct CaptureImageAnalysisView: View {
                                 state.error = localized("capture_image.question_limit")
                             } else {
                                 state.draft = ""
-                                state.request = .init(question: state.question, provider: provider, model: chatModel, api: api)
+                                state.status = provider == .antigravity ? localized("capture_text.ai_agy_starting") : ""
+                                let selectedModel = provider == .antigravity ? agyModel : chatModel
+                                state.request = .init(question: state.question, provider: provider, model: selectedModel, api: api)
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -77,13 +88,19 @@ struct CaptureImageAnalysisView: View {
                     } else {
                         Button(localized("capture_image.cancel")) {
                             state.request = nil
+                            state.status = ""
                             state.draft = ""
                         }
                     }
                 }
                 HStack {
                     Text(localized("capture_image.result")).font(.headline)
-                    if state.request != nil { ProgressView().controlSize(.small) }
+                    if state.request != nil {
+                        ProgressView().controlSize(.small)
+                        if !state.status.isEmpty {
+                            Text(state.status).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
                     Spacer()
                     Button(localized("capture_text.copy")) {
                         NSPasteboard.general.clearContents()
@@ -137,6 +154,22 @@ struct CaptureImageAnalysisView: View {
                 ) { text in
                     if state.request?.id == request.id { state.draft = text }
                 }
+            case .antigravity:
+                let cli = try CaptureTranslationSettings.antigravityCLI()
+                answer = try await cli.analyze(
+                    analysis, model: request.model,
+                    onReady: {
+                        timing.mark("session.ready")
+                        Task { @MainActor in
+                            if state.request?.id == request.id { state.status = localized("capture_image.analyzing") }
+                        }
+                    },
+                    onText: { text in
+                        Task { @MainActor in
+                            if state.request?.id == request.id { state.draft = text }
+                        }
+                    }
+                )
             case .apiKey:
                 guard let api = request.api, let key = CaptureTranslationSettings.apiKey(for: api.endpoint) else {
                     throw CloudTranslation.Failure.invalidConfiguration
@@ -158,6 +191,7 @@ struct CaptureImageAnalysisView: View {
             }
         }
         guard state.request?.id == request.id else { return }
+        state.status = ""
         state.draft = ""
         state.request = nil
     }

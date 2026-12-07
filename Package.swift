@@ -10,7 +10,7 @@ let package = Package(
     products: [.library(name: "StitchCore", targets: ["StitchCore"]), .executable(name: "Screenshot", targets: ["Screenshot"])],
     dependencies: [
         .package(url: "https://github.com/kirktools/pkg-logging.git", exact: "0.1.0"),
-        .package(url: "https://github.com/kirktools/pkg-translation.git", exact: "0.1.0"),
+        .package(url: "https://github.com/kirktools/pkg-translation.git", exact: "0.2.0"),
     ],
     targets: [.target(name: "StitchCore"),
               .executableTarget(name: "Screenshot", dependencies: [
