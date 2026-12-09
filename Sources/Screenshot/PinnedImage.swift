@@ -75,12 +75,12 @@ final class PinnedImageWindow: NSWindow {
         screens: [(frame: CGRect, visibleFrame: CGRect, backingScale: CGFloat)],
         fallback: (visibleFrame: CGRect, backingScale: CGFloat)
     ) -> (available: CGRect, backingScale: CGFloat) {
-        guard let region, region.width > 0, region.height > 0 else { return fallback }
+        guard let region, region.width > 0, region.height > 0 else { return (fallback.visibleFrame, fallback.backingScale) }
         let intersected = screens.filter { $0.frame.intersects(region) }
         guard let primary = intersected.max(by: { left, right in
             let a = left.frame.intersection(region), b = right.frame.intersection(region)
             return a.width * a.height < b.width * b.height
-        }) else { return fallback }
+        }) else { return (fallback.visibleFrame, fallback.backingScale) }
         if intersected.count == 1 { return (primary.visibleFrame, primary.backingScale) }
         let union = intersected.dropFirst().reduce(intersected[0].visibleFrame) { $0.union($1.visibleFrame) }
         let sharedMinY = intersected.map(\.visibleFrame.minY).max() ?? union.minY
