@@ -70,23 +70,35 @@ final class PinnedImageWindow: NSWindow {
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
 
-    private static func targetBounds(for region: CGRect?) -> (available: CGRect, backingScale: CGFloat) {
-        let screens = NSScreen.screens
-        let fallback = NSScreen.main ?? screens.first
-        let fallbackRect = fallback?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
-        let fallbackScale = fallback?.backingScaleFactor ?? 1
-        guard let region, region.width > 0, region.height > 0 else {
-            return (fallbackRect, fallbackScale)
-        }
+    static func availableBounds(
+        for region: CGRect?,
+        screens: [(frame: CGRect, visibleFrame: CGRect, backingScale: CGFloat)],
+        fallback: (visibleFrame: CGRect, backingScale: CGFloat)
+    ) -> (available: CGRect, backingScale: CGFloat) {
+        guard let region, region.width > 0, region.height > 0 else { return fallback }
         let intersected = screens.filter { $0.frame.intersects(region) }
         guard let primary = intersected.max(by: { left, right in
             let a = left.frame.intersection(region), b = right.frame.intersection(region)
             return a.width * a.height < b.width * b.height
-        }) else {
-            return (fallbackRect, fallbackScale)
-        }
-        let available = intersected.dropFirst().reduce(intersected[0].visibleFrame) { $0.union($1.visibleFrame) }
-        return (available, primary.backingScaleFactor)
+        }) else { return fallback }
+        if intersected.count == 1 { return (primary.visibleFrame, primary.backingScale) }
+        let union = intersected.dropFirst().reduce(intersected[0].visibleFrame) { $0.union($1.visibleFrame) }
+        let sharedMinY = intersected.map(\.visibleFrame.minY).max() ?? union.minY
+        let sharedMaxY = intersected.map(\.visibleFrame.maxY).min() ?? union.maxY
+        let available = sharedMaxY > sharedMinY
+            ? CGRect(x: union.minX, y: sharedMinY, width: union.width, height: sharedMaxY - sharedMinY)
+            : union
+        return (available, primary.backingScale)
+    }
+
+    private static func targetBounds(for region: CGRect?) -> (available: CGRect, backingScale: CGFloat) {
+        let fallbackScreen = NSScreen.main ?? NSScreen.screens.first
+        let fallback = (
+            visibleFrame: fallbackScreen?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800),
+            backingScale: fallbackScreen?.backingScaleFactor ?? 1
+        )
+        let screens = NSScreen.screens.map { ($0.frame, $0.visibleFrame, $0.backingScaleFactor) }
+        return availableBounds(for: region, screens: screens, fallback: fallback)
     }
 
     private init(image: CGImage, region: CGRect?) {
@@ -109,7 +121,7 @@ final class PinnedImageWindow: NSWindow {
         window.title = "贴图 · 拖动移动，拖边缩放"; window.level = .floating
         window.isReleasedWhenClosed = false; window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentAspectRatio = NSSize(width: image.width, height: image.height)
-        window.contentMinSize = NSSize(width: min(80, max(16, contentRect.width)), height: min(60, max(16, contentRect.height)))
+        window.contentMinSize = NSSize(width: max(1, min(80, contentRect.width)), height: max(1, min(60, contentRect.height)))
         let view = PinnedImageView(frame: CGRect(origin: .zero, size: contentRect.size))
         view.image = image.nsImage; view.imageScaling = .scaleProportionallyUpOrDown
         window.contentView = view; window.isMovableByWindowBackground = true
