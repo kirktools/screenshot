@@ -12,8 +12,10 @@ final class PinnedImageWindow: NSWindow {
 @MainActor final class PinnedImage: NSWindowController, NSWindowDelegate {
     private static var instances: [UUID: PinnedImage] = [:]
     static var diagnosticWindows: [NSWindow] { instances.values.compactMap(\.window) }
+    private static let windowStyleMask: NSWindow.StyleMask = [.titled, .closable, .resizable]
     private let id = UUID()
     private let byteCount: Int
+
     static func show(_ image: CGImage, near region: CGRect?) throws {
         let bytes = image.bytesPerRow * image.height
         guard instances.count < 10, instances.values.reduce(bytes, { $0 + $1.byteCount }) <= 256_000_000 else {
@@ -22,18 +24,94 @@ final class PinnedImageWindow: NSWindow {
         let controller = PinnedImage(image: image, region: region)
         instances[controller.id] = controller; controller.showWindow(nil)
     }
+
+    /// 按截图原位置和尺寸计算贴图内容区域；无选区时按屏幕缩放因子折算逻辑尺寸并居中显示。
+    static func contentRect(
+        forImageSize imageSize: CGSize,
+        region: CGRect?,
+        available: CGRect,
+        backingScale: CGFloat,
+        chromeSize: CGSize
+    ) -> CGRect {
+        let imageWidth = max(1, imageSize.width)
+        let imageHeight = max(1, imageSize.height)
+        let maxContentWidth = max(1, available.width - chromeSize.width)
+        let maxContentHeight = max(1, available.height - chromeSize.height)
+
+        let size: CGSize
+        let idealOrigin: CGPoint
+        if let region, region.width > 0, region.height > 0 {
+            let fitWidth = min(region.width, maxContentWidth)
+            let fitHeight = min(region.height, maxContentHeight)
+            let scale = min(fitWidth / imageWidth, fitHeight / imageHeight)
+            size = CGSize(width: max(1, imageWidth * scale), height: max(1, imageHeight * scale))
+            idealOrigin = CGPoint(x: region.midX - size.width / 2, y: region.midY - size.height / 2)
+        } else {
+            let scaleFactor = max(1, backingScale)
+            let insetX = min(30, available.width / 4)
+            let insetY = min(30, available.height / 4)
+            let fallbackBounds = available.insetBy(dx: insetX, dy: insetY)
+            let fallbackMaxWidth = max(1, fallbackBounds.width - chromeSize.width)
+            let fallbackMaxHeight = max(1, fallbackBounds.height - chromeSize.height)
+            let logicalWidth = imageWidth / scaleFactor
+            let logicalHeight = imageHeight / scaleFactor
+            let scale = min(1, min(fallbackMaxWidth / logicalWidth, fallbackMaxHeight / logicalHeight))
+            size = CGSize(width: max(1, logicalWidth * scale), height: max(1, logicalHeight * scale))
+            idealOrigin = CGPoint(
+                x: fallbackBounds.midX - size.width / 2,
+                y: fallbackBounds.midY - (size.height + chromeSize.height) / 2
+            )
+        }
+
+        let maxX = available.maxX - size.width - chromeSize.width
+        let maxY = available.maxY - size.height - chromeSize.height
+        let x = min(max(idealOrigin.x, available.minX), max(available.minX, maxX))
+        let y = min(max(idealOrigin.y, available.minY), max(available.minY, maxY))
+        return CGRect(origin: CGPoint(x: x, y: y), size: size)
+    }
+
+    private static func targetBounds(for region: CGRect?) -> (available: CGRect, backingScale: CGFloat) {
+        let screens = NSScreen.screens
+        let fallback = NSScreen.main ?? screens.first
+        let fallbackRect = fallback?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+        let fallbackScale = fallback?.backingScaleFactor ?? 1
+        guard let region, region.width > 0, region.height > 0 else {
+            return (fallbackRect, fallbackScale)
+        }
+        let intersected = screens.filter { $0.frame.intersects(region) }
+        guard let primary = intersected.max(by: { left, right in
+            let a = left.frame.intersection(region), b = right.frame.intersection(region)
+            return a.width * a.height < b.width * b.height
+        }) else {
+            return (fallbackRect, fallbackScale)
+        }
+        let available = intersected.dropFirst().reduce(intersected[0].visibleFrame) { $0.union($1.visibleFrame) }
+        return (available, primary.backingScaleFactor)
+    }
+
     private init(image: CGImage, region: CGRect?) {
         byteCount = image.bytesPerRow * image.height
-        let screen = NSScreen.screens.first { $0.frame.intersects(region ?? .zero) } ?? NSScreen.main!
-        let available = screen.visibleFrame.insetBy(dx: 30, dy: 30)
-        let scale = min(1, min(available.width / CGFloat(image.width), available.height / CGFloat(image.height)))
-        let size = NSSize(width: max(80, CGFloat(image.width)*scale), height: max(60, CGFloat(image.height)*scale))
-        let window = PinnedImageWindow(contentRect: CGRect(origin: CGPoint(x: available.midX-size.width/2, y: available.midY-size.height/2), size: size), styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        let (available, backingScale) = Self.targetBounds(for: region)
+        let chromeSize = NSWindow.frameRect(forContentRect: .zero, styleMask: Self.windowStyleMask).size
+        let contentRect = Self.contentRect(
+            forImageSize: CGSize(width: image.width, height: image.height),
+            region: region,
+            available: available,
+            backingScale: backingScale,
+            chromeSize: chromeSize
+        )
+        let window = PinnedImageWindow(
+            contentRect: contentRect,
+            styleMask: Self.windowStyleMask,
+            backing: .buffered,
+            defer: false
+        )
         window.title = "贴图 · 拖动移动，拖边缩放"; window.level = .floating
         window.isReleasedWhenClosed = false; window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentAspectRatio = NSSize(width: image.width, height: image.height)
-        window.minSize = NSSize(width: 80, height: 60)
-        let view = PinnedImageView(); view.image = image.nsImage; view.imageScaling = .scaleProportionallyUpOrDown
+        window.contentMinSize = NSSize(width: min(80, max(16, contentRect.width)), height: min(60, max(16, contentRect.height)))
+        let view = PinnedImageView(frame: CGRect(origin: .zero, size: contentRect.size))
+        view.image = image.nsImage; view.imageScaling = .scaleProportionallyUpOrDown
         window.contentView = view; window.isMovableByWindowBackground = true
         super.init(window: window); window.delegate = self
     }
