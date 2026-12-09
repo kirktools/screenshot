@@ -12,6 +12,7 @@ import StitchCore
     guard localized("capture.normal") != "capture.normal" else { throw CaptureError.message("运行位置的语言资源未加载") }
     try await runDiagnosticsSelfTest()
     try await runEditorControlsSelfTest()
+    try runPinnedImageLayoutSelfTest()
     try runLongImageBudgetSelfTest()
     try runNewTextDefaultsSelfTest()
     try runEditorLayoutSelfTest()
@@ -521,7 +522,9 @@ import StitchCore
     let ctx = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.setFillColor(NSColor.white.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 200))
     let image = ctx.makeImage()!
-    let editor = EditorController(image: image, region: CGRect(x: 100, y: 200, width: 320, height: 200))
+    let visible = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+    let region = CGRect(x: visible.minX + 100, y: visible.minY + 120, width: 320, height: 200)
+    let editor = EditorController(image: image, region: region)
     editor.showWindow(nil); defer { editor.close(); EditorHoverHelp.hide() }
     let buttons = editor.diagnosticToolbarViews.compactMap { $0 as? EditorIconButton }
     guard let shape = buttons.first(where: { $0.toolTip == "矩形 / 圆形" }), let pin = buttons.first(where: { $0.toolTip == "钉到屏幕" }) else { throw CaptureError.message("形状或贴图图标缺失") }
@@ -544,13 +547,64 @@ import StitchCore
     try require(EditorHoverHelp.diagnosticWindow!.level.rawValue > shape.window!.level.rawValue, "悬停提示被工具栏遮住")
     EditorHoverHelp.hide()
     try require(EditorHoverHelp.diagnosticWindow?.isVisible == false, "悬停提示未隐藏")
+    let expectedRegion = editor.captureRegion!
     pin.performClick(nil)
     guard let pinned = PinnedImage.diagnosticWindows.first else { throw CaptureError.message("钉到屏幕没有生成贴图") }
     try require(pinned.isVisible && pinned.level == .floating, "贴图未置顶")
     try require(pinned.styleMask.contains(.resizable) && pinned.styleMask.contains(.closable), "贴图不能缩放或关闭")
     try require(pinned.contentView is PinnedImageView && pinned.isMovableByWindowBackground, "贴图未提供拖动行为")
+    let pinnedContent = pinned.contentRect(forFrameRect: pinned.frame)
+    try require(abs(pinnedContent.minX - expectedRegion.minX) <= 1 && abs(pinnedContent.minY - expectedRegion.minY) <= 1, "贴图位置未沿用截图选区")
+    try require(abs(pinnedContent.width - expectedRegion.width) <= 1 && abs(pinnedContent.height - expectedRegion.height) <= 1, "贴图尺寸未沿用截图选区")
     pinned.close()
     try require(PinnedImage.diagnosticWindows.isEmpty, "关闭贴图未释放管理引用")
+}
+
+@MainActor private func runPinnedImageLayoutSelfTest() throws {
+    func require(_ value: Bool, _ message: String) throws { if !value { throw CaptureError.message(message) } }
+    func assertRect(_ actual: CGRect, matches expected: CGRect, tolerance: CGFloat = 0.5, _ message: String) throws {
+        try require(
+            abs(actual.minX - expected.minX) < tolerance && abs(actual.minY - expected.minY) < tolerance
+                && abs(actual.width - expected.width) < tolerance && abs(actual.height - expected.height) < tolerance,
+            message
+        )
+    }
+
+    let available = CGRect(x: 0, y: 25, width: 1440, height: 850)
+    let chrome = CGSize(width: 0, height: 28)
+
+    let retinaRegion = CGRect(x: 200, y: 300, width: 320, height: 200)
+    let retinaPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 640, height: 400), region: retinaRegion, available: available, backingScale: 2, chromeSize: chrome)
+    try assertRect(retinaPinned, matches: retinaRegion, "Retina 贴图未按原选区尺寸与位置生成")
+
+    let smallRegion = CGRect(x: 500, y: 400, width: 48, height: 48)
+    let smallPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 96, height: 96), region: smallRegion, available: available, backingScale: 2, chromeSize: chrome)
+    try assertRect(smallPinned, matches: smallRegion, "小尺寸贴图被错误放大")
+
+    let topEdgeRegion = CGRect(x: 200, y: 675, width: 320, height: 200)
+    let topEdgePinned = PinnedImage.contentRect(forImageSize: CGSize(width: 640, height: 400), region: topEdgeRegion, available: available, backingScale: 2, chromeSize: chrome)
+    try require(abs(topEdgePinned.width - 320) < 0.5 && abs(topEdgePinned.height - 200) < 0.5 && topEdgePinned.maxY + chrome.height <= available.maxY + 0.5, "贴近顶部菜单栏的贴图标题栏超出可见区")
+
+    let longPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 800, height: 3000), region: CGRect(x: 200, y: 150, width: 400, height: 500), available: available, backingScale: 2, chromeSize: chrome)
+    try require(abs(longPinned.height - 500) < 0.5 && abs(longPinned.width / longPinned.height - 800.0 / 3000.0) < 0.01, "长图贴图未在选区内按原图比例适配")
+
+    let secondaryAvailable = CGRect(x: -1920, y: 0, width: 1920, height: 1055)
+    let secondaryRegion = CGRect(x: -1500, y: 300, width: 400, height: 250)
+    let secondaryPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 800, height: 500), region: secondaryRegion, available: secondaryAvailable, backingScale: 2, chromeSize: chrome)
+    try assertRect(secondaryPinned, matches: secondaryRegion, "副屏负坐标贴图定位错误")
+
+    let fallbackPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 640, height: 400), region: nil, available: available, backingScale: 2, chromeSize: chrome)
+    try require(abs(fallbackPinned.width - 320) < 0.5 && abs(fallbackPinned.height - 200) < 0.5, "无选区贴图未按屏幕缩放折算逻辑尺寸")
+
+    let staggeredScreens: [(frame: CGRect, visibleFrame: CGRect, backingScale: CGFloat)] = [
+        (frame: CGRect(x: 0, y: 0, width: 1440, height: 900), visibleFrame: CGRect(x: 0, y: 25, width: 1440, height: 850), backingScale: 2),
+        (frame: CGRect(x: 1440, y: 0, width: 1920, height: 1440), visibleFrame: CGRect(x: 1440, y: 0, width: 1920, height: 1415), backingScale: 2),
+    ]
+    let spanningRegion = CGRect(x: 1240, y: 675, width: 400, height: 200)
+    let staggeredBounds = PinnedImage.availableBounds(for: spanningRegion, screens: staggeredScreens, fallback: (available, 2))
+    try assertRect(staggeredBounds.available, matches: CGRect(x: 0, y: 25, width: 3360, height: 850), "跨不同高度双屏未按纵向交集约束可见区")
+    let spanningPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 800, height: 400), region: spanningRegion, available: staggeredBounds.available, backingScale: staggeredBounds.backingScale, chromeSize: chrome)
+    try require(spanningPinned.maxY + chrome.height <= 875.5, "跨不同高度双屏贴图标题栏超出较矮屏菜单栏")
 }
 
 @MainActor private func runEditorLayoutSelfTest() throws {
