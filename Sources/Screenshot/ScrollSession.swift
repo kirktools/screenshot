@@ -329,24 +329,46 @@ private final class ScrollPreviewCanvas: NSView {
         default: return "持续无法找到可靠重叠，可能滚动过快或内容重排。请回到预览顶部或底部附近，会自动接续；可撤销上一段。"
         }
     }
+    private struct PreparedRebase {
+        let body: StitchPiece
+        let historyEntry: (upward: Bool, checkpoint: ScrollCaptureTracker)
+        let topCap: StitchPiece?
+        let bottomCap: StitchPiece?
+        let bytes: Int
+    }
+
     private func append(_ piece: StitchPiece, checkpoint: ScrollCaptureTracker, topCap: StitchPiece?, bottomCap: StitchPiece?) {
-        // 第一次识别固定区域时，把原始首帧无损拆成顶部、正文和底部；首帧内容不丢弃。
-        if pieces.count == 1, history.first?.checkpoint.contentInsets == FixedRegionInsets.none, checkpoint.contentInsets != .none {
-            guard rebaseSeed(insets: checkpoint.contentInsets) else { pending = true; pause("无法分离固定区域，请缩小选区后重试。"); return }
+        // 首次识别固定区域或补检薄底边时，先纯计算 rebase 结果，待全部预算校验通过后再原子提交，避免超限时破坏原有分段与历史。
+        let previousInsets = history.last?.checkpoint.contentInsets ?? .none
+        var preparedRebase: PreparedRebase? = nil
+        if !pieces.isEmpty, previousInsets != checkpoint.contentInsets {
+            guard let prepared = prepareRebase(from: previousInsets, to: checkpoint.contentInsets, activeColumns: checkpoint.activeColumns) else {
+                pending = true; pause("无法分离固定区域，请缩小选区后重试。"); return
+            }
+            preparedRebase = prepared
         }
-        let previous = capHistory.last
-        let nextTop = topCap ?? previous?.top, nextBottom = bottomCap ?? previous?.bottom
-        let totalRows = pieces.reduce(piece.addedRows) { $0 + $1.addedRows } + (nextTop?.addedRows ?? 0) + (nextBottom?.addedRows ?? 0)
+        let basePiecesRows = preparedRebase.map { $0.body.addedRows } ?? pieces.reduce(0) { $0 + $1.addedRows }
+        let baseTop = preparedRebase?.topCap ?? capHistory.last?.top
+        let baseBottom = preparedRebase?.bottomCap ?? capHistory.last?.bottom
+        let baseMemoryBytes = preparedRebase?.bytes ?? memoryBytes
+        let nextTop = topCap ?? baseTop, nextBottom = bottomCap ?? baseBottom
+        let totalRows = basePiecesRows + piece.addedRows + (nextTop?.addedRows ?? 0) + (nextBottom?.addedRows ?? 0)
         let bytes = retainedBytes(piece) + (topCap.map(retainedBytes) ?? 0) + (bottomCap.map(retainedBytes) ?? 0)
         guard captureLimits.accepts(width: piece.image.width, height: totalRows) else {
             pending = true
             pause("图片总像素已达本机导出预算（约 \(captureLimits.pixels / 1_000_000) 百万像素），已有内容保留。请完成保存；不会缩图或丢段。")
             return
         }
-        guard memoryBytes + bytes + piece.frame.pixels.count * 3 <= captureLimits.retainedBytes else {
+        guard baseMemoryBytes + bytes + piece.frame.pixels.count * 3 <= captureLimits.retainedBytes else {
             pending = true
             pause("已保存条带与撤销检查点达到本机保留内存预算（约 \(captureLimits.retainedBytes / 1_000_000) MB）。请完成保存，已有内容保留。")
             return
+        }
+        if let prepared = preparedRebase {
+            pieces = [prepared.body]
+            history = [prepared.historyEntry]
+            capHistory = [(prepared.topCap, prepared.bottomCap, prepared.bytes)]
+            memoryBytes = prepared.bytes
         }
         let upward = !pieces.isEmpty && checkpoint.lastExtensionWasUpward
         let changedDirection = history.last?.upward != upward
@@ -356,21 +378,78 @@ private final class ScrollPreviewCanvas: NSView {
         if changedDirection || now - previewTime >= 0.15 { updatePreview(); previewTime = now }
         showStatus(nil)
     }
-    private func rebaseSeed(insets: FixedRegionInsets) -> Bool {
+
+    /// 纯计算 rebase 结果，不修改成员状态。
+    /// 说明：若小步起步已产生多段 pieces 后再补检出固定底边/顶栏，历史小段内部已混入的微量固定边框像素无法仅靠裁切合成图首尾回溯消除，
+    /// 此处仅剥离合成图首尾固定区并同步检查点；同时限制参与同步 compose 的像素规模，避免极高长图在 @MainActor 阻塞。
+    private func prepareRebase(from previous: FixedRegionInsets, to next: FixedRegionInsets, activeColumns: Range<Int>? = nil) -> PreparedRebase? {
+        if pieces.count == 1 && previous == .none {
+            return prepareSeedRebase(insets: next, activeColumns: activeColumns)
+        }
+        let deltaTop = next.top - previous.top
+        let deltaBottom = next.bottom - previous.bottom
+        let currentRows = pieces.reduce(0) { $0 + $1.addedRows }
+        guard deltaTop >= 0, deltaBottom >= 0, deltaTop + deltaBottom > 0,
+              let firstPiece = pieces.first,
+              let lastPiece = pieces.last,
+              let lastHistory = history.last,
+              firstPiece.image.width * currentRows <= captureLimits.pixels / 4,
+              let syncedCheckpoint = lastHistory.checkpoint.rebased(insets: next, activeColumns: activeColumns),
+              let combined = compose(pieces),
+              combined.height > deltaTop + deltaBottom,
+              let bodyCrop = combined.cropping(to: CGRect(x: 0, y: deltaTop, width: combined.width, height: combined.height - deltaTop - deltaBottom)),
+              let bodyImage = copiedStrip(bodyCrop, rows: bodyCrop.height) else { return nil }
+        func cap(_ count: Int, top: Bool) -> StitchPiece? {
+            guard count > 0, let image = copiedStrip(combined, rows: count, fromTop: top) else { return nil }
+            return StitchPiece(image: image, addedRows: count, frame: image.grayFrame())
+        }
+        func mergeCaps(_ piecesToMerge: [StitchPiece]) -> StitchPiece? {
+            guard let merged = compose(piecesToMerge) else { return nil }
+            return StitchPiece(image: merged, addedRows: merged.height, frame: merged.grayFrame())
+        }
+        let newTop: StitchPiece?
+        if deltaTop > 0 {
+            guard let deltaCap = cap(deltaTop, top: true) else { return nil }
+            if let existingTop = capHistory.last?.top {
+                guard let merged = mergeCaps([existingTop, deltaCap]) else { return nil }
+                newTop = merged
+            } else {
+                newTop = deltaCap
+            }
+        } else {
+            newTop = capHistory.last?.top
+        }
+        let newBottom: StitchPiece?
+        if deltaBottom > 0 {
+            guard let deltaCap = cap(deltaBottom, top: false) else { return nil }
+            if let existingBottom = capHistory.last?.bottom {
+                guard let merged = mergeCaps([deltaCap, existingBottom]) else { return nil }
+                newBottom = merged
+            } else {
+                newBottom = deltaCap
+            }
+        } else {
+            newBottom = capHistory.last?.bottom
+        }
+        let body = StitchPiece(image: bodyImage, addedRows: bodyImage.height, frame: lastPiece.frame)
+        let bytes = retainedBytes(body) + (newTop.map(retainedBytes) ?? 0) + (newBottom.map(retainedBytes) ?? 0)
+        return PreparedRebase(body: body, historyEntry: (lastHistory.upward, syncedCheckpoint), topCap: newTop, bottomCap: newBottom, bytes: bytes)
+    }
+
+    private func prepareSeedRebase(insets: FixedRegionInsets, activeColumns: Range<Int>? = nil) -> PreparedRebase? {
         guard let seed = pieces.first, let bodyCrop = seed.image.cropping(to: CGRect(x: 0, y: insets.top, width: seed.image.width, height: seed.image.height-insets.top-insets.bottom)),
-              let bodyImage = copiedStrip(bodyCrop, rows: bodyCrop.height) else { return false }
+              let bodyImage = copiedStrip(bodyCrop, rows: bodyCrop.height) else { return nil }
         func cap(_ count: Int, top: Bool) -> StitchPiece? {
             guard count > 0, let image = copiedStrip(seed.image, rows: count, fromTop: top) else { return nil }
             return StitchPiece(image: image, addedRows: count, frame: image.grayFrame())
         }
         let top = cap(insets.top, top: true), bottom = cap(insets.bottom, top: false)
-        guard (insets.top == 0 || top != nil), (insets.bottom == 0 || bottom != nil) else { return false }
+        guard (insets.top == 0 || top != nil), (insets.bottom == 0 || bottom != nil) else { return nil }
         let body = StitchPiece(image: bodyImage, addedRows: bodyImage.height, frame: seed.frame)
-        var tracker = ScrollCaptureTracker(contentInsets: insets)
+        var tracker = ScrollCaptureTracker(contentInsets: insets, activeColumns: activeColumns)
         _ = tracker.consume(seed.frame, at: 0)
         let bytes = retainedBytes(body) + (top.map(retainedBytes) ?? 0) + (bottom.map(retainedBytes) ?? 0)
-        pieces[0] = body; history[0] = (false, tracker); capHistory[0] = (top, bottom, bytes); memoryBytes = bytes
-        return true
+        return PreparedRebase(body: body, historyEntry: (false, tracker), topCap: top, bottomCap: bottom, bytes: bytes)
     }
     private func updatePreview() {
         let height = displayPieces.reduce(0) { $0 + $1.addedRows }, width = pieces.first?.image.width ?? 1

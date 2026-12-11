@@ -44,21 +44,30 @@ public struct StitchMatcher: Sendable {
         }
     }
     public func verticalMatch(previous a: GrayFrame, next b: GrayFrame) -> VerticalMatchResult {
+        verticalMatch(previous: a, next: b, columns: nil)
+    }
+    public func verticalMatch(previous a: GrayFrame, next b: GrayFrame, columns: Range<Int>?) -> VerticalMatchResult {
         guard a.width == b.width, a.height == b.height, a.sourceWidth == b.sourceWidth else { return .rejected(.incompatibleSize) }
-        guard a.height >= 80, a.width >= 16 else { return .rejected(.insufficientOverlap) }
+        let cols = columns ?? 0..<a.width
+        guard cols.lowerBound >= 0, cols.upperBound <= a.width, a.height >= 80, cols.count >= 16 else {
+            return .rejected(.insufficientOverlap)
+        }
         // 全图均值很小也可能是稀疏文字在移动，须同时检查显著变化的像素比例。
-        if difference(a, b) < 0.6 {
+        if denseError(a, b, shift: 0, columns: cols) < 0.6 {
             var changed = 0
-            for i in a.pixels.indices where abs(Int(a.pixels[i]) - Int(b.pixels[i])) > 3 { changed += 1 }
-            if changed <= max(1, a.pixels.count / 10_000) { return .unchanged }
+            for y in 0..<a.height {
+                let row = y * a.width
+                for x in cols where abs(Int(a.pixels[row + x]) - Int(b.pixels[row + x])) > 3 { changed += 1 }
+            }
+            if changed <= max(1, (cols.count * a.height) / 10_000) { return .unchanged }
         }
         let limit = Int(Double(a.height) * 0.78)
-        // 原始纵向像素搜索；每条候选行检查所有列，再对最佳候选做全重叠校验。
+        // 原始纵向像素搜索；每条候选行检查活跃列，再对最佳候选做全重叠校验。
         let step = 1
-        let rows = informativeRows(a)
+        let rows = informativeRows(a, columns: cols)
         var coarse: [(Int, Double)] = []
         for shift in stride(from: -limit, through: limit, by: step) where abs(shift) >= 1 {
-            coarse.append((shift, error(a, b, shift: shift, rows: rows)))
+            coarse.append((shift, error(a, b, shift: shift, rows: rows, columns: cols)))
         }
         let ordered = coarse.sorted { $0.1 < $1.1 }
         guard let first = ordered.first, first.1 < 12 else { return .rejected(.insufficientOverlap) }
@@ -66,7 +75,7 @@ public struct StitchMatcher: Sendable {
         var candidates: [Int: Double] = [:]
         for (seed, _) in seeds {
             for d in max(-limit, seed - step)...min(limit, seed + step) where abs(d) >= 1 {
-                if candidates[d] == nil { candidates[d] = denseError(a, b, shift: d) }
+                if candidates[d] == nil { candidates[d] = denseError(a, b, shift: d, columns: cols) }
             }
         }
         let ranked = candidates.sorted { $0.value < $1.value }
@@ -85,25 +94,26 @@ public struct StitchMatcher: Sendable {
             var sum = 0.0, count = 0
             var signal = 0.0, excess = 0.0
             for y in start..<end {
-                for x in 0..<a.width {
-                    let delta = abs(Int(a.pixels[(y + aStart) * a.width + x]) - Int(b.pixels[(y + bStart) * b.width + x]))
+                let aRow = (y + aStart) * a.width, bRow = (y + bStart) * b.width
+                for x in cols {
+                    let ai = aRow + x, bi = bRow + x
+                    let delta = abs(Int(a.pixels[ai]) - Int(b.pixels[bi]))
                     sum += Double(delta); excess += Double(max(0, delta - 2))
-                    let ai = (y + aStart) * a.width + x, bi = (y + bStart) * b.width + x
-                    if x > 0 {
+                    if x > cols.lowerBound {
                         signal += Double(max(abs(Int(a.pixels[ai]) - Int(a.pixels[ai - 1])), abs(Int(b.pixels[bi]) - Int(b.pixels[bi - 1]))))
                     }
                     count += 1
                 }
             }
-            // 不能让大面积相同背景掩盖文字差异；误差还须小于局部字形信号。
-            if count > 0 && (sum / Double(count) > 5 || excess > signal * 0.3) {
+            // 不能让大面积相同背景掩盖文字差异；误差还须小于局部字形信号（纯留白带允许微弱渲染/阴影噪点）。
+            if count > 0 && (sum / Double(count) > 5 || excess > max(Double(count) * 0.12, signal * 0.3)) {
                 return .rejected(.changedContent)
             }
         }
         return .translated(rows: shift)
     }
     /// 每个纵向小区间保留最有横向纹理的两行，避免固定网格恰好落在字间留白。
-    private func informativeRows(_ frame: GrayFrame) -> [Int] {
+    private func informativeRows(_ frame: GrayFrame, columns cols: Range<Int>) -> [Int] {
         var rows: [Int] = []
         let size = max(1, frame.height / 32)
         for start in stride(from: 0, to: frame.height, by: size) {
@@ -111,8 +121,11 @@ public struct StitchMatcher: Sendable {
             var ranked: [(Int, Int)] = []
             for y in start..<end {
                 var energy = 0
-                for x in 1..<frame.width {
-                    energy += abs(Int(frame.pixels[y * frame.width + x]) - Int(frame.pixels[y * frame.width + x - 1]))
+                let row = y * frame.width
+                if cols.count > 1 {
+                    for x in (cols.lowerBound + 1)..<cols.upperBound {
+                        energy += abs(Int(frame.pixels[row + x]) - Int(frame.pixels[row + x - 1]))
+                    }
                 }
                 ranked.append((y, energy))
             }
@@ -124,14 +137,15 @@ public struct StitchMatcher: Sendable {
         }
         return rows
     }
-    private func denseError(_ a: GrayFrame, _ b: GrayFrame, shift: Int) -> Double {
-        error(a, b, shift: shift, rows: Array(max(shift, 0)..<min(a.height, a.height + shift)))
+    private func denseError(_ a: GrayFrame, _ b: GrayFrame, shift: Int, columns cols: Range<Int>? = nil) -> Double {
+        error(a, b, shift: shift, rows: Array(max(shift, 0)..<min(a.height, a.height + shift)), columns: cols ?? 0..<a.width)
     }
-    private func error(_ a: GrayFrame, _ b: GrayFrame, shift: Int, rows: [Int]) -> Double {
+    private func error(_ a: GrayFrame, _ b: GrayFrame, shift: Int, rows: [Int], columns cols: Range<Int>) -> Double {
         var total = 0, count = 0
         for y in rows where y - shift >= 0 && y - shift < b.height {
-            for x in 0..<a.width {
-                total += abs(Int(a.pixels[y * a.width + x]) - Int(b.pixels[(y - shift) * b.width + x]))
+            let aRow = y * a.width, bRow = (y - shift) * b.width
+            for x in cols {
+                total += abs(Int(a.pixels[aRow + x]) - Int(b.pixels[bRow + x]))
                 count += 1
             }
         }
