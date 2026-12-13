@@ -718,6 +718,24 @@ import StitchCore
     guard let redacted = render(canvas.state), try CaptureTextRecognition.recognize(redacted).isEmpty else {
         throw CaptureError.message("截图文字识别读出了被遮挡内容")
     }
+    guard let warmupImage = CaptureTextRecognition.makeWarmupImage(),
+          try CaptureTextRecognition.recognize(warmupImage).contains("Aa") else {
+        throw CaptureError.message("OCR 预热图未覆盖文字识别阶段")
+    }
+    let suite = "com.kirktools.screenshot.ocr-warmup-test.\(UUID().uuidString)"
+    guard let defaults = UserDefaults(suiteName: suite) else {
+        throw CaptureError.message("无法创建 OCR 预热测试偏好存储")
+    }
+    defer { defaults.removePersistentDomain(forName: suite) }
+    guard CaptureTextRecognition.needsWarmup(defaults: defaults, signature: "0.4.2(18)|macOS 27.2"),
+          !CaptureTextRecognition.currentWarmupSignature.isEmpty else {
+        throw CaptureError.message("OCR 预热初始状态判断异常")
+    }
+    CaptureTextRecognition.markWarmed(defaults: defaults, signature: "0.4.2(18)|macOS 27.2")
+    guard !CaptureTextRecognition.needsWarmup(defaults: defaults, signature: "0.4.2(18)|macOS 27.2"),
+          CaptureTextRecognition.needsWarmup(defaults: defaults, signature: "0.4.3(19)|macOS 27.2") else {
+        throw CaptureError.message("OCR 预热版本签名失效逻辑异常")
+    }
 }
 
 /// 建立真实宿主窗口，检查加载中的短内容无法改变浮窗尺寸。
@@ -740,6 +758,12 @@ import StitchCore
     try checkSize()
     try await Task.sleep(for: .milliseconds(120))
     try checkSize()
+    model.source = nil
+    model.recognitionFailed = false
+    model.recognitionSlow = true
+    try await Task.sleep(for: .milliseconds(50))
+    try checkSize()
+    model.recognitionSlow = false
     model.source = "Original text"
     model.status = localized("capture_text.language_download")
     try await Task.sleep(for: .milliseconds(50))

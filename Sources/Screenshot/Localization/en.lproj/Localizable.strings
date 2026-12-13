@@ -10,6 +10,7 @@
 "capture_text.extract" = "Extract Text";
 "capture_text.panel_title" = "Screenshot Text";
 "capture_text.recognizing" = "Recognizing text…";
+"capture_text.recognizing_slow" = "Preparing the system text model on first use or after an update can take up to a minute…";
 "capture_text.ocr_error" = "Recognition failed. Select the region again to retry.";
 "capture_text.empty" = "No text was recognized.";
 "capture_text.target" = "Translate to";

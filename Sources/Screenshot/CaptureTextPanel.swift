@@ -1,18 +1,126 @@
 import AppKit
+import CoreText
 import KirkTranslation
 import KirkTranslationUI
 import SwiftUI
 import Vision
 
 enum CaptureTextRecognition {
-    static func recognize(_ image: CGImage) throws -> String {
+    private static let warmupDefaultsKey = "capture.ocr.warmedSignature"
+    @MainActor private static var warmupTask: Task<Void, Never>?
+    @MainActor private static var warmupGeneration: UInt64 = 0
+
+    /// 包装 VNRecognizeTextRequest，允许取消回调从任意线程安全地调用 `VNRequest.cancel()`。
+    final class RequestBox: @unchecked Sendable {
+        fileprivate let request: VNRecognizeTextRequest
+
+        init() {
+            let request = VNRecognizeTextRequest()
+            request.recognitionLevel = .accurate
+            request.automaticallyDetectsLanguage = true
+            self.request = request
+        }
+
+        func cancel() {
+            request.cancel()
+        }
+    }
+
+    static var currentWarmupSignature: String {
+        let bundle = Bundle.main
+        let version = bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
+        let build = bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        return "\(version)(\(build))|\(ProcessInfo.processInfo.operatingSystemVersionString)"
+    }
+
+    static func needsWarmup(defaults: UserDefaults = .standard, signature: String = currentWarmupSignature) -> Bool {
+        defaults.string(forKey: warmupDefaultsKey) != signature
+    }
+
+    static func markWarmed(defaults: UserDefaults = .standard, signature: String = currentWarmupSignature) {
+        defaults.set(signature, forKey: warmupDefaultsKey)
+    }
+
+    /// 生成带极简文字的小图，确保 Vision 检测与识别两阶段模型都会被预热并写入 ANE 缓存。
+    static func makeWarmupImage() -> CGImage? {
+        let width = 160
+        let height = 48
+        guard let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else { return nil }
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        let font = CTFontCreateWithName("Helvetica" as CFString, 28, nil)
+        let attributes: [NSAttributedString.Key: Any] = [
+            NSAttributedString.Key(kCTFontAttributeName as String): font,
+            NSAttributedString.Key(kCTForegroundColorAttributeName as String): CGColor(red: 0, green: 0, blue: 0, alpha: 1)
+        ]
+        let line = CTLineCreateWithAttributedString(NSAttributedString(string: "Aa", attributes: attributes))
+        context.textPosition = CGPoint(x: 24, y: 14)
+        CTLineDraw(line, context)
+        return context.makeImage()
+    }
+
+    /// 仅在应用更新或 macOS 升级后的首次启动时，延迟低优先级预热一次 Vision OCR。
+    @MainActor static func scheduleWarmupIfNeeded(
+        defaults: UserDefaults = .standard,
+        signature: String = currentWarmupSignature,
+        delay: Duration = .seconds(5)
+    ) {
+        guard warmupTask == nil, needsWarmup(defaults: defaults, signature: signature) else { return }
+        warmupGeneration &+= 1
+        let generation = warmupGeneration
+        warmupTask = Task { @MainActor in
+            defer {
+                if warmupGeneration == generation { warmupTask = nil }
+            }
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, needsWarmup(defaults: defaults, signature: signature),
+                  let image = makeWarmupImage() else { return }
+            let timing = CaptureTiming(source: "translation.ocr.warmup")
+            let requestBox = RequestBox()
+            let worker = Task.detached(priority: .background) {
+                try recognize(image, using: requestBox)
+            }
+            do {
+                let text = try await withTaskCancellationHandler {
+                    try await worker.value
+                } onCancel: {
+                    requestBox.cancel()
+                    worker.cancel()
+                }
+                guard !Task.isCancelled else {
+                    timing.finish("cancelled")
+                    return
+                }
+                if !text.isEmpty {
+                    markWarmed(defaults: defaults, signature: signature)
+                    timing.finish("success")
+                } else {
+                    timing.finish("empty")
+                }
+            } catch {
+                if Task.isCancelled {
+                    timing.finish("cancelled")
+                } else {
+                    timing.finish("failed", error: "ocr_warmup_failed")
+                }
+            }
+        }
+    }
+
+    @MainActor static func cancelPendingWarmup() {
+        warmupTask?.cancel()
+        warmupTask = nil
+    }
+
+    static func recognize(_ image: CGImage, using box: RequestBox = RequestBox()) throws -> String {
         try Task.checkCancellation()
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.automaticallyDetectsLanguage = true
-        try VNImageRequestHandler(cgImage: image, orientation: .up).perform([request])
+        try VNImageRequestHandler(cgImage: image, orientation: .up).perform([box.request])
+        try Task.checkCancellation()
         // Vision 的文本观察结果包含分行信息，保留原来的换行，方便复制报错等内容。
-        return (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+        return (box.request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
     }
 }
 
@@ -78,6 +186,7 @@ final class CaptureTextPanel: NSPanel {
 
     @Published var source: String?
     @Published var recognitionFailed = false
+    @Published var recognitionSlow = false
     @Published var sentencePairs: TranslationSentencePairs?
     @Published var translated = ""
     @Published var partialTranslation = ""
@@ -113,28 +222,51 @@ struct CaptureTextView: View {
                     translationControls(source)
                 }
             } else {
-                ProgressView(localized("capture_text.recognizing"))
+                VStack(alignment: .leading, spacing: 6) {
+                    ProgressView(localized("capture_text.recognizing"))
+                    if model.recognitionSlow {
+                        Text(localized("capture_text.recognizing_slow"))
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
             }
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .task {
+            CaptureTextRecognition.cancelPendingWarmup()
             let timing = CaptureTiming(source: "translation.ocr")
-            let worker = Task.detached(priority: .userInitiated) { try CaptureTextRecognition.recognize(image) }
+            let requestBox = CaptureTextRecognition.RequestBox()
+            let slowHintTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(2))
+                guard !Task.isCancelled, model.source == nil, !model.recognitionFailed else { return }
+                timing.mark("ocr.slow")
+                model.recognitionSlow = true
+            }
+            defer { slowHintTask.cancel() }
+            let worker = Task.detached(priority: .userInitiated) {
+                try CaptureTextRecognition.recognize(image, using: requestBox)
+            }
             do {
                 let text = try await withTaskCancellationHandler {
                     try await worker.value
                 } onCancel: {
+                    slowHintTask.cancel()
+                    requestBox.cancel()
                     worker.cancel()
                 }
                 timing.finish(Task.isCancelled ? "cancelled" : (text.isEmpty ? "empty" : "success"))
                 guard !Task.isCancelled else { return }
+                if !text.isEmpty { CaptureTextRecognition.markWarmed() }
+                model.recognitionSlow = false
                 model.source = text
             } catch {
                 if Task.isCancelled {
                     timing.finish("cancelled")
                 } else {
                     timing.finish("failed", error: "ocr_failed")
+                    model.recognitionSlow = false
                     model.recognitionFailed = true
                 }
             }

@@ -10,6 +10,7 @@
 "capture_text.extract" = "提取文字";
 "capture_text.panel_title" = "截图文字";
 "capture_text.recognizing" = "正在识别文字…";
+"capture_text.recognizing_slow" = "首次识别或系统更新后准备文字模型可能需要数十秒，请稍候…";
 "capture_text.ocr_error" = "识别失败，请重新框选后重试。";
 "capture_text.empty" = "没有识别到文字。";
 "capture_text.target" = "译为";

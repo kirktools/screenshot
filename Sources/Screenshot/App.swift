@@ -208,6 +208,7 @@ struct ScreenPermissionAccess {
         if CommandLine.arguments.contains("--demo-editor") { present(makeDemoImage()); return }
         #endif
         // 菜单栏工具启动时保持安静；设置只由明确的菜单或快捷键动作打开。
+        CaptureTextRecognition.scheduleWarmupIfNeeded()
     }
     func configureMenuBar() {
         guard item == nil else { return }
