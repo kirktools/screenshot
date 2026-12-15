@@ -13,6 +13,7 @@ import StitchCore
     try await runDiagnosticsSelfTest()
     try await runEditorControlsSelfTest()
     try runPinnedImageLayoutSelfTest()
+    try runPinnedImageActionsSelfTest()
     try runLongImageBudgetSelfTest()
     try runNewTextDefaultsSelfTest()
     try runEditorLayoutSelfTest()
@@ -605,6 +606,74 @@ import StitchCore
     try assertRect(staggeredBounds.available, matches: CGRect(x: 0, y: 25, width: 3360, height: 850), "跨不同高度双屏未按纵向交集约束可见区")
     let spanningPinned = PinnedImage.contentRect(forImageSize: CGSize(width: 800, height: 400), region: spanningRegion, available: staggeredBounds.available, backingScale: staggeredBounds.backingScale, chromeSize: chrome)
     try require(spanningPinned.maxY + chrome.height <= 875.5, "跨不同高度双屏贴图标题栏超出较矮屏菜单栏")
+}
+
+@MainActor private func runPinnedImageActionsSelfTest() throws {
+    func require(_ value: Bool, _ message: String) throws { if !value { throw CaptureError.message(message) } }
+    let ctx = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+    ctx.setFillColor(NSColor.white.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 200))
+    let image = ctx.makeImage()!
+    let firstAnnotation = Annotation(tool: .rectangle, start: CGPoint(x: 20, y: 20), end: CGPoint(x: 120, y: 90), color: .red, lineWidth: 3)
+    let initialState = EditState(image: image, annotations: [firstAnnotation])
+    guard let rendered = render(initialState) else { throw CaptureError.message("贴图自测渲染失败") }
+    let visible = NSScreen.main?.visibleFrame ?? CGRect(x: 0, y: 0, width: 1280, height: 800)
+    let region = CGRect(x: visible.minX + 120, y: visible.minY + 140, width: 320, height: 200)
+    try PinnedImage.show(initialState, rendered: rendered, near: region)
+    defer { PinnedImage.diagnosticWindows.forEach { $0.close() } }
+
+    guard let controller = PinnedImage.diagnosticControllers.first, let pinned = controller.window else {
+        throw CaptureError.message("贴图窗口未创建")
+    }
+    try require(pinned.titlebarAccessoryViewControllers.count == 1 && pinned.titlebarAccessoryViewControllers.first?.layoutAttribute == .trailing,
+                "贴图标题栏右侧操作区未配置")
+    try require(controller.isPinnedOnTop && pinned.level == .floating, "贴图默认未置顶")
+    controller.diagnosticPinButton.performClick(nil)
+    try require(!controller.isPinnedOnTop && pinned.level == .normal, "取消置顶未切换窗口层级")
+    try require(pinned.collectionBehavior.contains(.canJoinAllSpaces), "取消置顶不应移除跨空间行为")
+    controller.diagnosticPinButton.performClick(nil)
+    try require(controller.isPinnedOnTop && pinned.level == .floating, "重新置顶未恢复浮动层级")
+
+    let menuItems = controller.diagnosticContextMenu().items.filter { !$0.isSeparatorItem }
+    let titles = menuItems.map(\.title)
+    try require(titles == ["编辑", "置顶显示", "复制图片", "另存为 PNG…"], "贴图右键菜单项不完整")
+    try require(menuItems.allSatisfy { $0.keyEquivalent.isEmpty }, "贴图右键菜单不应绑定快捷键")
+
+    controller.diagnosticEditButton.performClick(nil)
+    try require(!pinned.isVisible, "进入二次编辑时原贴图未暂时隐藏")
+    guard let cancelEditor = controller.diagnosticStandaloneEditor else { throw CaptureError.message("二次编辑未打开编辑器") }
+    try require(cancelEditor.canvas.state.annotations.count == 1, "二次编辑未保留原有标注图层")
+    let cancelButtons = cancelEditor.diagnosticToolbarViews.compactMap { $0 as? EditorIconButton }
+    for button in cancelButtons {
+        if let icon = button.image {
+            try require(icon.size == NSSize(width: 24, height: 24) && icon.isTemplate, "二次编辑工具栏图标尺寸或模板属性不一致")
+        }
+    }
+    guard let cancelButton = cancelButtons.first(where: { $0.toolTip == "取消编辑 Esc" }) else {
+        throw CaptureError.message("二次编辑缺少取消按钮")
+    }
+    cancelButton.performClick(nil)
+    try require(pinned.isVisible && controller.diagnosticEditState.annotations.count == 1, "取消二次编辑后未恢复原贴图")
+
+    controller.diagnosticEditButton.performClick(nil)
+    guard let applyEditor = controller.diagnosticStandaloneEditor else { throw CaptureError.message("再次进入二次编辑失败") }
+    let secondAnnotation = Annotation(tool: .arrow, start: CGPoint(x: 140, y: 40), end: CGPoint(x: 240, y: 120), color: .blue, lineWidth: 3)
+    applyEditor.canvas.state.annotations.append(secondAnnotation)
+    guard let applyButton = applyEditor.diagnosticToolbarViews.compactMap({ $0 as? EditorIconButton }).first(where: { $0.toolTip == "更新贴图 ↩" }) else {
+        throw CaptureError.message("二次编辑缺少更新贴图按钮")
+    }
+    applyButton.performClick(nil)
+    try require(PinnedImage.diagnosticWindows.count == 1 && PinnedImage.diagnosticWindows.first === pinned && pinned.isVisible,
+                "应用二次编辑后未原地更新原贴图窗口")
+    try require(controller.diagnosticEditState.annotations.count == 2, "应用二次编辑后未保存新增标注图层")
+
+    controller.diagnosticEditButton.performClick(nil)
+    guard let copyCloseEditor = controller.diagnosticStandaloneEditor else { throw CaptureError.message("第三次进入二次编辑失败") }
+    guard let copyCloseButton = copyCloseEditor.diagnosticToolbarViews.compactMap({ $0 as? EditorIconButton }).first(where: { $0.toolTip == "复制并关闭贴图" }) else {
+        throw CaptureError.message("二次编辑缺少复制并关闭贴图按钮")
+    }
+    copyCloseButton.performClick(nil)
+    try require(PinnedImage.diagnosticWindows.isEmpty, "复制并关闭贴图后未关闭原贴图")
+    try require(NSPasteboard.general.data(forType: .png) != nil, "复制并关闭贴图未写入 PNG 剪贴板")
 }
 
 @MainActor private func runEditorLayoutSelfTest() throws {

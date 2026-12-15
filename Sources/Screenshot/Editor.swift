@@ -188,7 +188,8 @@ private struct ShapeEditGesture {
     private var textOrigin: CGPoint = .zero
     private var textColor: AnnotationColor = .red
     private var textLineWidth: CGFloat = 3
-    init(image: CGImage) { state = EditState(image: image); super.init(frame: .zero) }
+    init(state: EditState) { self.state = state; super.init(frame: .zero) }
+    convenience init(image: CGImage) { self.init(state: EditState(image: image)) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -602,12 +603,24 @@ final class EditorToolbarPanel: NSPanel {
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         return toolbar.contentView.map(descendants) ?? []
     }
+    struct PinnedEditSession {
+        let apply: (EditState, CGImage) -> Void
+        let copyAndClose: () -> Void
+        let cancel: () -> Void
+    }
+    private var pinnedSession: PinnedEditSession?
+    private var pinnedSessionResolved = false
     var requestScroll: (() -> Void)?
     var requestGIF: ((CGRect) -> Void)?
     var dismissed: (() -> Void)?
-    init(image: CGImage, region: CGRect? = nil, allowScroll: Bool = false, frozenCapture: FrozenCapture? = nil) {
-        canvas = EditorCanvas(image: image)
+    convenience init(image: CGImage, region: CGRect? = nil, allowScroll: Bool = false, frozenCapture: FrozenCapture? = nil) {
+        self.init(state: EditState(image: image), region: region, allowScroll: allowScroll, frozenCapture: frozenCapture, pinnedSession: nil)
+    }
+    init(state: EditState, region: CGRect? = nil, allowScroll: Bool = false, frozenCapture: FrozenCapture? = nil, pinnedSession: PinnedEditSession? = nil) {
+        let image = state.image
+        canvas = EditorCanvas(state: state)
         self.frozenCapture = frozenCapture
+        self.pinnedSession = pinnedSession
         if frozenCapture != nil { canvas.state.captureRegion = region }
         let screen = NSScreen.screens.first(where: { $0.frame.intersects(region ?? .zero) }) ?? NSScreen.main!
         visibleFrame = screen.visibleFrame
@@ -705,8 +718,8 @@ final class EditorToolbarPanel: NSPanel {
         let undo = icon("arrow.uturn.backward", "撤销 ⌘Z", target: canvas, action: #selector(EditorCanvas.undo(_:)))
         let redo = icon("arrow.uturn.forward", "重做 ⇧⌘Z", target: canvas, action: #selector(EditorCanvas.redo(_:)))
         let save = icon("square.and.arrow.down", "保存 PNG ⌘S", target: self, action: #selector(saveEditing))
-        let cancel = icon("xmark", "取消 Esc", target: self, action: #selector(cancelEditing))
-        let done = icon("checkmark", "复制并完成 ↩", target: self, action: #selector(completeEditing))
+        let cancel = icon("xmark", pinnedSession != nil ? "取消编辑 Esc" : "取消 Esc", target: self, action: #selector(cancelEditing))
+        let done = icon("checkmark", pinnedSession != nil ? "更新贴图 ↩" : "复制并完成 ↩", target: self, action: #selector(completeEditing))
         done.contentTintColor = .systemGreen; cancel.contentTintColor = .systemRed
         let handle = toolbarHandle
         handle.isBordered = false; handle.toolTip = "拖动工具栏；双击恢复自动位置"
@@ -746,8 +759,10 @@ final class EditorToolbarPanel: NSPanel {
             controls.append(button)
             controls.append(icon("gif", "录制 GIF（使用当前选区，不包含标注）", target: self, action: #selector(beginGIF)))
         }
-        let pin = icon("pin", "钉到屏幕", target: self, action: #selector(pinEditing))
-        controls += [save, pin, cancel, done]
+        let secondaryAction = pinnedSession != nil
+            ? icon("doc.on.doc", "复制并关闭贴图", target: self, action: #selector(copyAndClosePinned))
+            : icon("pin", "钉到屏幕", target: self, action: #selector(pinEditing))
+        controls += [save, secondaryAction, cancel, done]
         let mainRow = NSStackView(views: controls); mainRow.spacing = 8
         mainRow.distribution = .fill; mainRow.alignment = .centerY; mainRow.identifier = NSUserInterfaceItemIdentifier("editor.main")
         for (index, size) in [20.0, 28.0, 44.0].enumerated() {
@@ -927,13 +942,44 @@ final class EditorToolbarPanel: NSPanel {
         toolbar.orderOut(nil); toolbar.close()
         backdrops.forEach { ($0.contentView as? EditorBackdrop)?.frozenCapture = nil; $0.orderOut(nil); $0.close() }; backdrops.removeAll()
         super.close()
+        if let session = pinnedSession, !pinnedSessionResolved {
+            pinnedSessionResolved = true
+            pinnedSession = nil
+            session.cancel()
+        } else {
+            pinnedSession = nil
+        }
     }
     @objc private func saveEditing() {
         toolbar.makeFirstResponder(nil); canvas.saveDocument(nil)
     }
     @objc private func completeEditing() {
         toolbar.makeFirstResponder(nil)
+        if let session = pinnedSession {
+            canvas.commitText()
+            var finalState = canvas.state
+            finalState.captureRegion = nil
+            guard let rendered = finalState.annotations.isEmpty ? finalState.image : render(finalState) else {
+                showError(CaptureError.message("无法渲染图片"))
+                return
+            }
+            pinnedSessionResolved = true
+            close()
+            session.apply(finalState, rendered)
+            dismissed?()
+            return
+        }
         if canvas.copyImage() { close(); dismissed?() }
+    }
+    @objc private func copyAndClosePinned() {
+        toolbar.makeFirstResponder(nil)
+        guard let session = pinnedSession else { return }
+        if canvas.copyImage() {
+            pinnedSessionResolved = true
+            close()
+            session.copyAndClose()
+            dismissed?()
+        }
     }
     @objc private func cancelEditing() { close(); dismissed?() }
     @objc private func beginScroll() { close(); requestScroll?() }
@@ -979,8 +1025,13 @@ final class EditorToolbarPanel: NSPanel {
     }
     @objc private func pinEditing() {
         toolbar.makeFirstResponder(nil); canvas.commitText()
-        guard let image = render(canvas.state) else { return }
-        do { try PinnedImage.show(image, near: captureRegion); close(); dismissed?() }
+        var state = canvas.state
+        state.captureRegion = nil
+        if frozenCapture != nil, let compact = copiedStrip(state.image, rows: state.image.height) {
+            state.image = compact
+        }
+        guard let image = state.annotations.isEmpty ? state.image : render(state) else { return }
+        do { try PinnedImage.show(state, rendered: image, near: captureRegion); close(); dismissed?() }
         catch { showError(error) }
     }
     @objc private func showContentActions(_ sender: NSButton) {

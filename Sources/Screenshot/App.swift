@@ -203,6 +203,9 @@ struct ScreenPermissionAccess {
             MainActor.assumeIsolated { self?.lastExternalApp = running }
         }
         normal = load("screenshot.region", fallback: ApplicationFlavor.isDevelopment ? .fallbackNormal : .normal); scroll = load("screenshot.scroll", fallback: ApplicationFlavor.isDevelopment ? .fallbackScroll : .scroll)
+        PinnedImage.editHandler = { [weak self] state, region, session in
+            self?.presentPinnedEdit(state, region: region, session: session)
+        }
         configureMenuBar(); registerTools(); refreshMenu()
         #if SCREENSHOT_DOCUMENTATION_DEMO
         if CommandLine.arguments.contains("--demo-editor") { present(makeDemoImage()); return }
@@ -454,6 +457,19 @@ struct ScreenPermissionAccess {
                     try self.beginScroll(region, provider: provider)
                 } catch { self.busy = false; self.provider = nil; showError(error) }
             }
+        }
+        showEditor(); refreshMenu()
+    }
+    private func presentPinnedEdit(_ state: EditState, region: CGRect, session: EditorController.PinnedEditSession) {
+        guard !installingUpdate else { session.cancel(); return }
+        editor?.close()
+        let controller = EditorController(state: state, region: region, pinnedSession: session)
+        editor = controller
+        controller.dismissed = { [weak self] in
+            guard let self else { return }
+            self.busy = false
+            if self.editor === controller { self.editor = nil }
+            self.refreshMenu()
         }
         showEditor(); refreshMenu()
     }

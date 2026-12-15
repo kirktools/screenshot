@@ -4,7 +4,7 @@ extension CaptureIcons {
     /// 截图工具栏统一使用 24 pt 画布、1.8 pt 圆角描边与单色模板。
     /// 避免系统符号的字形度量与自绘图标混排产生尺寸和视觉重量差异。
     static func toolbar(_ name: String) -> NSImage? {
-        let supported = ["rectangle", "circle", "arrow.up.right", "textbox", "square.grid.3x3.fill", "arrow.uturn.backward", "arrow.uturn.forward", "square.and.arrow.down", "pin", "xmark", "checkmark", "ellipsis", "chevron.down", "arrow.up.and.down", "crop", "gif", "sparkles"]
+        let supported = ["rectangle", "circle", "arrow.up.right", "textbox", "square.grid.3x3.fill", "arrow.uturn.backward", "arrow.uturn.forward", "square.and.arrow.down", "pin", "xmark", "checkmark", "ellipsis", "chevron.down", "arrow.up.and.down", "crop", "gif", "sparkles", "doc.on.doc"]
         guard supported.contains(name) else { return nil }
         let image = NSImage(size: NSSize(width: 24, height: 24), flipped: false) { _ in
             NSColor.black.setStroke(); NSColor.black.setFill()
@@ -84,6 +84,9 @@ extension CaptureIcons {
             case "crop":
                 path([CGPoint(x: 7, y: 22), CGPoint(x: 7, y: 7), CGPoint(x: 22, y: 7)])
                 path([CGPoint(x: 2, y: 17), CGPoint(x: 17, y: 17), CGPoint(x: 17, y: 2)])
+            case "doc.on.doc":
+                roundedRect(CGRect(x: 9, y: 3, width: 11, height: 14))
+                path([CGPoint(x: 9, y: 7), CGPoint(x: 4, y: 7), CGPoint(x: 4, y: 21), CGPoint(x: 15, y: 21), CGPoint(x: 15, y: 17)])
             default: break
             }
             return true
