@@ -203,6 +203,9 @@ struct ScreenPermissionAccess {
             MainActor.assumeIsolated { self?.lastExternalApp = running }
         }
         normal = load("screenshot.region", fallback: ApplicationFlavor.isDevelopment ? .fallbackNormal : .normal); scroll = load("screenshot.scroll", fallback: ApplicationFlavor.isDevelopment ? .fallbackScroll : .scroll)
+        PinnedImage.editHandler = { [weak self] state, region, session in
+            self?.presentPinnedEdit(state, region: region, session: session)
+        }
         configureMenuBar(); registerTools(); refreshMenu()
         #if SCREENSHOT_DOCUMENTATION_DEMO
         if CommandLine.arguments.contains("--demo-editor") { present(makeDemoImage()); return }
@@ -428,10 +431,14 @@ struct ScreenPermissionAccess {
         guard session.start() else { self.session = nil; throw CaptureError.message("无法注册回车/Esc 会话快捷键") }
     }
     private func present(_ image: CGImage, region: CGRect? = nil, allowScroll: Bool = false, frozenCapture: FrozenCapture? = nil) {
-        editor?.close()
+        let previousEditor = editor
         let controller = EditorController(image: image, region: region, allowScroll: allowScroll, frozenCapture: frozenCapture)
         editor = controller
-        controller.dismissed = { [weak self] in self?.busy = false }
+        previousEditor?.close()
+        controller.dismissed = { [weak self, weak controller] in
+            guard let self, self.editor === controller else { return }
+            self.busy = false
+        }
         controller.requestGIF = { [weak self] region in
             guard let self else { return }
             self.busy = true; self.previousApp?.activate(options: [])
@@ -456,6 +463,27 @@ struct ScreenPermissionAccess {
             }
         }
         showEditor(); refreshMenu()
+    }
+    @discardableResult
+    private func presentPinnedEdit(_ state: EditState, region: CGRect, session pinnedSession: EditorController.PinnedEditSession) -> EditorController? {
+        guard !installingUpdate, selector == nil, self.session == nil, gifRecorder == nil, (!busy || editor != nil) else {
+            pinnedSession.cancel()
+            return nil
+        }
+        let previousEditor = editor
+        let controller = EditorController(state: state, region: region, pinnedSession: pinnedSession)
+        editor = controller
+        previousEditor?.close()
+        controller.dismissed = { [weak self, weak controller] in
+            guard let self else { return }
+            if self.editor === controller {
+                self.editor = nil
+                self.busy = false
+                self.refreshMenu()
+            }
+        }
+        showEditor(); refreshMenu()
+        return controller
     }
     @objc private func showEditor() { guard !installingUpdate else { return }; busy = true; NSApp.activate(ignoringOtherApps: true); editor?.showWindow(nil) }
     @objc private func quit() { session?.cancelCapture(); NSApp.terminate(nil) }
