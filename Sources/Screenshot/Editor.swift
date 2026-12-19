@@ -610,6 +610,7 @@ final class EditorToolbarPanel: NSPanel {
     }
     private var pinnedSession: PinnedEditSession?
     private var pinnedSessionResolved = false
+    private var didNotifyDismissed = false
     var requestScroll: (() -> Void)?
     var requestGIF: ((CGRect) -> Void)?
     var dismissed: (() -> Void)?
@@ -926,6 +927,11 @@ final class EditorToolbarPanel: NSPanel {
         super.showWindow(sender)
         window?.makeKeyAndOrderFront(nil); sizeBadge.orderFrontRegardless(); toolbar.orderFrontRegardless()
     }
+    private func notifyDismissed() {
+        guard !didNotifyDismissed else { return }
+        didNotifyDismissed = true
+        dismissed?()
+    }
     override func close() {
         toolbarMenu.dismiss()
         EditorHoverHelp.hide()
@@ -942,12 +948,13 @@ final class EditorToolbarPanel: NSPanel {
         toolbar.orderOut(nil); toolbar.close()
         backdrops.forEach { ($0.contentView as? EditorBackdrop)?.frozenCapture = nil; $0.orderOut(nil); $0.close() }; backdrops.removeAll()
         super.close()
-        if let session = pinnedSession, !pinnedSessionResolved {
-            pinnedSessionResolved = true
+        if let session = pinnedSession {
             pinnedSession = nil
-            session.cancel()
-        } else {
-            pinnedSession = nil
+            if !pinnedSessionResolved {
+                pinnedSessionResolved = true
+                session.cancel()
+                notifyDismissed()
+            }
         }
     }
     @objc private func saveEditing() {
@@ -966,10 +973,10 @@ final class EditorToolbarPanel: NSPanel {
             pinnedSessionResolved = true
             close()
             session.apply(finalState, rendered)
-            dismissed?()
+            notifyDismissed()
             return
         }
-        if canvas.copyImage() { close(); dismissed?() }
+        if canvas.copyImage() { close(); notifyDismissed() }
     }
     @objc private func copyAndClosePinned() {
         toolbar.makeFirstResponder(nil)
@@ -978,10 +985,10 @@ final class EditorToolbarPanel: NSPanel {
             pinnedSessionResolved = true
             close()
             session.copyAndClose()
-            dismissed?()
+            notifyDismissed()
         }
     }
-    @objc private func cancelEditing() { close(); dismissed?() }
+    @objc private func cancelEditing() { close(); notifyDismissed() }
     @objc private func beginScroll() { close(); requestScroll?() }
     @objc private func beginGIF() {
         guard let region = captureRegion else { return }
@@ -1031,7 +1038,7 @@ final class EditorToolbarPanel: NSPanel {
             state.image = compact
         }
         guard let image = state.annotations.isEmpty ? state.image : render(state) else { return }
-        do { try PinnedImage.show(state, rendered: image, near: captureRegion); close(); dismissed?() }
+        do { try PinnedImage.show(state, rendered: image, near: captureRegion); close(); notifyDismissed() }
         catch { showError(error) }
     }
     @objc private func showContentActions(_ sender: NSButton) {

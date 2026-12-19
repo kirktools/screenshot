@@ -16,8 +16,11 @@ final class PinnedImageWindow: NSWindow {
     private static var instances: [UUID: PinnedImage] = [:]
     static var diagnosticWindows: [NSWindow] { instances.values.compactMap(\.window) }
     static var diagnosticControllers: [PinnedImage] { Array(instances.values) }
-    static var editHandler: ((EditState, CGRect, EditorController.PinnedEditSession) -> Void)?
+    static var editHandler: ((EditState, CGRect, EditorController.PinnedEditSession) -> EditorController?)?
     private static let windowStyleMask: NSWindow.StyleMask = [.titled, .closable, .resizable]
+    private static let defaultMinimumContentWidth: CGFloat = 120
+    private static let defaultMinimumContentHeight: CGFloat = 60
+    private static let minimumAccessoryWindowWidth: CGFloat = 112
     private let id = UUID()
     private var editState: EditState
     private var renderedImage: CGImage
@@ -25,6 +28,8 @@ final class PinnedImageWindow: NSWindow {
     private(set) var isPinnedOnTop = true
     private var isEditing = false
     private var standaloneEditor: EditorController?
+    private weak var activeEditor: EditorController?
+    private var titlebarAccessory: NSTitlebarAccessoryViewController?
     private let imageView: PinnedImageView
     private let editButton: NSButton
     private let pinButton: NSButton
@@ -34,6 +39,7 @@ final class PinnedImageWindow: NSWindow {
     var diagnosticEditState: EditState { editState }
     var diagnosticRenderedImage: CGImage { renderedImage }
     var diagnosticStandaloneEditor: EditorController? { standaloneEditor }
+    var diagnosticActiveEditor: EditorController? { activeEditor }
     func diagnosticContextMenu() -> NSMenu { buildContextMenu() }
 
     private static func storageBytes(state: EditState, rendered: CGImage) -> Int {
@@ -55,6 +61,40 @@ final class PinnedImageWindow: NSWindow {
         }
         let controller = PinnedImage(state: sanitized, rendered: rendered, region: region)
         instances[controller.id] = controller; controller.showWindow(nil)
+    }
+
+    static func minimumContentSize(for contentSize: CGSize) -> NSSize {
+        NSSize(
+            width: max(1, min(defaultMinimumContentWidth, contentSize.width)),
+            height: max(1, min(defaultMinimumContentHeight, contentSize.height))
+        )
+    }
+
+    /// 二次编辑更新图片尺寸时，保持编辑前后的显示缩放比、以原中心对齐，并钳制在屏幕可见区内。
+    static func updatedContentRect(
+        from currentContent: CGRect,
+        previousImageSize: CGSize,
+        newImageSize: CGSize,
+        available: CGRect,
+        chromeSize: CGSize
+    ) -> CGRect {
+        let previousWidth = max(1, previousImageSize.width)
+        let previousHeight = max(1, previousImageSize.height)
+        let newWidth = max(1, newImageSize.width)
+        let newHeight = max(1, newImageSize.height)
+        let zoom = min(max(1, currentContent.width) / previousWidth, max(1, currentContent.height) / previousHeight)
+        let idealWidth = max(1, newWidth * zoom)
+        let idealHeight = max(1, newHeight * zoom)
+        let maxContentWidth = max(1, available.width - chromeSize.width)
+        let maxContentHeight = max(1, available.height - chromeSize.height)
+        let fitScale = min(1, min(maxContentWidth / idealWidth, maxContentHeight / idealHeight))
+        let size = CGSize(width: max(1, idealWidth * fitScale), height: max(1, idealHeight * fitScale))
+        let idealOrigin = CGPoint(x: currentContent.midX - size.width / 2, y: currentContent.midY - size.height / 2)
+        let maxX = available.maxX - size.width - chromeSize.width
+        let maxY = available.maxY - size.height - chromeSize.height
+        let x = min(max(idealOrigin.x, available.minX), max(available.minX, maxX))
+        let y = min(max(idealOrigin.y, available.minY), max(available.minY, maxY))
+        return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
 
     /// 按截图原位置和尺寸计算贴图内容区域；无选区时按屏幕缩放因子折算逻辑尺寸并居中显示。
@@ -178,7 +218,7 @@ final class PinnedImageWindow: NSWindow {
         window.title = "贴图 · 拖动移动，拖边缩放"; window.level = .floating
         window.isReleasedWhenClosed = false; window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.contentAspectRatio = NSSize(width: rendered.width, height: rendered.height)
-        window.contentMinSize = NSSize(width: max(1, min(80, contentRect.width)), height: max(1, min(60, contentRect.height)))
+        window.contentMinSize = Self.minimumContentSize(for: contentRect.size)
         let view = PinnedImageView(frame: CGRect(origin: .zero, size: contentRect.size))
         view.image = rendered.nsImage; view.imageScaling = .scaleProportionallyUpOrDown
         window.contentView = view; window.isMovableByWindowBackground = true
@@ -192,7 +232,8 @@ final class PinnedImageWindow: NSWindow {
         editButton.contentTintColor = .labelColor
         pinButton.target = self; pinButton.action = #selector(togglePinOnTop)
         refreshPinAppearance()
-        window.addTitlebarAccessoryViewController(makeTitlebarAccessory())
+        titlebarAccessory = makeTitlebarAccessory()
+        updateTitlebarAccessoryVisibility()
         view.contextMenuProvider = { [weak self] in self?.buildContextMenu() ?? NSMenu() }
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -215,6 +256,16 @@ final class PinnedImageWindow: NSWindow {
         ])
         accessory.view = container
         return accessory
+    }
+
+    private func updateTitlebarAccessoryVisibility() {
+        guard let window, let accessory = titlebarAccessory else { return }
+        let shouldShow = window.frame.width >= Self.minimumAccessoryWindowWidth
+        if let index = window.titlebarAccessoryViewControllers.firstIndex(of: accessory) {
+            if !shouldShow { window.removeTitlebarAccessoryViewController(at: index) }
+        } else if shouldShow {
+            window.addTitlebarAccessoryViewController(accessory)
+        }
     }
 
     private func refreshPinAppearance() {
@@ -292,11 +343,15 @@ final class PinnedImageWindow: NSWindow {
             }
         )
         if let handler = Self.editHandler {
-            handler(editState, contentRect, session)
+            activeEditor = handler(editState, contentRect, session)
         } else {
             let editor = EditorController(state: editState, region: contentRect, pinnedSession: session)
-            editor.dismissed = { [weak self] in self?.standaloneEditor = nil }
+            editor.dismissed = { [weak self, weak editor] in
+                if self?.standaloneEditor === editor { self?.standaloneEditor = nil }
+                if self?.activeEditor === editor { self?.activeEditor = nil }
+            }
             standaloneEditor = editor
+            activeEditor = editor
             editor.showWindow(nil)
         }
     }
@@ -304,28 +359,32 @@ final class PinnedImageWindow: NSWindow {
     private func applyEdit(state: EditState, rendered: CGImage) {
         var sanitized = state
         sanitized.captureRegion = nil
-        let previousRatio = CGFloat(renderedImage.width) / max(1, CGFloat(renderedImage.height))
-        let newRatio = CGFloat(rendered.width) / max(1, CGFloat(rendered.height))
+        let previousWidth = max(1, renderedImage.width)
+        let previousHeight = max(1, renderedImage.height)
         editState = sanitized
         renderedImage = rendered
         byteCount = Self.storageBytes(state: sanitized, rendered: rendered)
         imageView.image = rendered.nsImage
         isEditing = false
+        activeEditor = nil
+        standaloneEditor = nil
         if let window {
             window.contentAspectRatio = NSSize(width: rendered.width, height: rendered.height)
-            if abs(previousRatio - newRatio) > 0.005 {
+            if rendered.width != previousWidth || rendered.height != previousHeight {
                 let currentContent = window.contentRect(forFrameRect: window.frame)
-                let (available, backingScale) = Self.targetBounds(for: currentContent)
+                let (available, _) = Self.targetBounds(for: currentContent)
                 let chromeSize = NSWindow.frameRect(forContentRect: .zero, styleMask: Self.windowStyleMask).size
-                let nextContent = Self.contentRect(
-                    forImageSize: CGSize(width: rendered.width, height: rendered.height),
-                    region: currentContent,
+                let nextContent = Self.updatedContentRect(
+                    from: currentContent,
+                    previousImageSize: CGSize(width: previousWidth, height: previousHeight),
+                    newImageSize: CGSize(width: rendered.width, height: rendered.height),
                     available: available,
-                    backingScale: backingScale,
                     chromeSize: chromeSize
                 )
+                window.contentMinSize = Self.minimumContentSize(for: nextContent.size)
                 window.setFrame(window.frameRect(forContentRect: nextContent), display: true)
             }
+            updateTitlebarAccessoryVisibility()
             window.level = isPinnedOnTop ? .floating : .normal
             showWindow(nil)
         }
@@ -334,18 +393,29 @@ final class PinnedImageWindow: NSWindow {
     private func restoreAfterEdit() {
         guard isEditing else { return }
         isEditing = false
+        activeEditor = nil
+        standaloneEditor = nil
         window?.level = isPinnedOnTop ? .floating : .normal
         showWindow(nil)
     }
 
     private func finishAndCloseAfterEdit() {
         isEditing = false
+        activeEditor = nil
+        standaloneEditor = nil
         close()
     }
 
+    func windowDidResize(_ notification: Notification) {
+        updateTitlebarAccessoryVisibility()
+    }
+
     func windowWillClose(_ notification: Notification) {
-        standaloneEditor?.close()
+        isEditing = false
+        let editor = activeEditor ?? standaloneEditor
+        activeEditor = nil
         standaloneEditor = nil
+        editor?.close()
         Self.instances.removeValue(forKey: id)
     }
 }
