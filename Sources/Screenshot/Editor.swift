@@ -178,6 +178,7 @@ private struct ShapeEditGesture {
     var maximumZoom: CGFloat = 1
     var finishRequested: (() -> Void)?
     var cancelRequested: (() -> Void)?
+    var saveRequested: (() -> Void)?
     var changed: (() -> Void)?
     var feedback: ((String) -> Void)?
     var cropRequested: ((CGRect) -> Bool)?
@@ -530,14 +531,19 @@ private struct ShapeEditGesture {
         } catch { showError(error); return false }
     }
     @objc func saveDocument(_ sender: Any?) {
+        if let saveRequested { saveRequested(); return }
+        saveImageToDisk()
+    }
+    func saveImageToDisk(chooseURL: @MainActor (NSSavePanel) -> URL? = { $0.runModal() == .OK ? $0.url : nil }) {
         commitText()
+        NSApp.activate(ignoringOtherApps: true)
         let panel = NSSavePanel(); panel.allowedContentTypes = [.png]
-        panel.level = NSWindow.Level(rawValue: NSWindow.Level.screenSaver.rawValue + 3)
         panel.nameFieldStringValue = "Screenshot-\(Date.now.formatted(.iso8601).replacingOccurrences(of: ":", with: "-" )).png"
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+        guard let url = chooseURL(panel) else { return }
         do {
             guard let output = render(state) else { throw CaptureError.message("无法渲染图片") }
             try output.png().write(to: url, options: .atomic)
+            feedback?("已保存 PNG")
         } catch { showError(error) }
     }
 }
@@ -563,6 +569,8 @@ final class EditorToolbarPanel: NSPanel {
     private let toolbar: NSPanel
     private var textPanel: CaptureTextPanel?
     private var editingSuspendedForAI = false
+    private var editingSuspendedForSave = false
+    var chooseSaveURL: @MainActor (NSSavePanel) -> URL? = { $0.runModal() == .OK ? $0.url : nil }
     private var toolbarOriginOverride: CGPoint?
     private var toolbarDragOrigin = CGPoint.zero
     private var backdrops: [NSWindow] = []
@@ -833,6 +841,7 @@ final class EditorToolbarPanel: NSPanel {
         canvas.feedback = { [weak self] message in self?.toolbarHandle.toolTip = message }
         canvas.finishRequested = { [weak self] in self?.completeEditing() }
         canvas.cancelRequested = { [weak self] in self?.cancelEditing() }
+        canvas.saveRequested = { [weak self] in self?.saveEditing() }
         if frozenCapture != nil {
             displayObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in
@@ -903,6 +912,9 @@ final class EditorToolbarPanel: NSPanel {
         toolbarOriginOverride = origin; layoutCapture()
     }
     override func showWindow(_ sender: Any?) {
+        if editingSuspendedForSave {
+            return
+        }
         if editingSuspendedForAI {
             textPanel?.makeKeyAndOrderFront(sender)
             return
@@ -936,6 +948,7 @@ final class EditorToolbarPanel: NSPanel {
         toolbarMenu.dismiss()
         EditorHoverHelp.hide()
         editingSuspendedForAI = false
+        editingSuspendedForSave = false
         closeTextPanel()
         resizeGesture = nil
         if let displayObserver { NotificationCenter.default.removeObserver(displayObserver); self.displayObserver = nil }
@@ -958,7 +971,27 @@ final class EditorToolbarPanel: NSPanel {
         }
     }
     @objc private func saveEditing() {
-        toolbar.makeFirstResponder(nil); canvas.saveDocument(nil)
+        guard !editingSuspendedForSave else { return }
+        toolbar.makeFirstResponder(nil)
+        canvas.commitText()
+        let hadVisibleTextPanel = textPanel?.isVisible == true
+        editingSuspendedForSave = true
+        hideEditingOverlay()
+        if hadVisibleTextPanel { textPanel?.orderOut(nil) }
+        defer {
+            let shouldRestore = editingSuspendedForSave
+            editingSuspendedForSave = false
+            if shouldRestore {
+                showWindow(nil)
+                if hadVisibleTextPanel, let textPanel {
+                    textPanel.level = editingSuspendedForAI ? .normal : captureTextPanelLevel
+                    textPanel.makeKeyAndOrderFront(nil)
+                } else if !editingSuspendedForAI {
+                    window?.makeFirstResponder(canvas)
+                }
+            }
+        }
+        canvas.saveImageToDisk(chooseURL: chooseSaveURL)
     }
     @objc private func completeEditing() {
         toolbar.makeFirstResponder(nil)
@@ -1081,16 +1114,21 @@ final class EditorToolbarPanel: NSPanel {
         NSWindow.Level(rawValue: toolbar.level.rawValue + 1)
     }
 
+    private func hideEditingOverlay() {
+        toolbarMenu.dismiss()
+        EditorHoverHelp.hide()
+        toolbar.orderOut(nil)
+        sizeBadge.orderOut(nil)
+        window?.orderOut(nil)
+        backdrops.forEach { $0.orderOut(nil) }
+    }
+
     private func setEditingSuspendedForAI(_ suspended: Bool) {
         guard editingSuspendedForAI != suspended else { return }
         editingSuspendedForAI = suspended
+        guard !editingSuspendedForSave else { return }
         if suspended {
-            toolbarMenu.dismiss()
-            EditorHoverHelp.hide()
-            toolbar.orderOut(nil)
-            sizeBadge.orderOut(nil)
-            window?.orderOut(nil)
-            backdrops.forEach { $0.orderOut(nil) }
+            hideEditingOverlay()
             textPanel?.level = .normal
             textPanel?.makeKeyAndOrderFront(nil)
         } else {

@@ -6,11 +6,13 @@ import KirkTranslationUI
 import ServiceManagement
 import SwiftUI
 import StitchCore
+import UniformTypeIdentifiers
 
 /// 不读取桌面、不申请权限：验证平台渲染、拼接方向和实际导出像素。
 @MainActor func runSelfTest() async throws {
     guard localized("capture.normal") != "capture.normal" else { throw CaptureError.message("运行位置的语言资源未加载") }
     try await runDiagnosticsSelfTest()
+    try runEditorSaveSuspensionSelfTest()
     try await runEditorControlsSelfTest()
     try runPinnedImageLayoutSelfTest()
     try runPinnedImageActionsSelfTest()
@@ -1019,6 +1021,69 @@ import StitchCore
     else { throw CaptureError.message("AI 识图设置未释放截图冻结层") }
     analysis.close()
     print("AI 翻译设置：冻结层暂停、浏览器窗口层级、返回及关闭恢复通过")
+}
+
+@MainActor private func runEditorSaveSuspensionSelfTest() throws {
+    let image = CGContext(data: nil, width: 320, height: 200, bitsPerComponent: 8, bytesPerRow: 0,
+                          space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!.makeImage()!
+    let region = CGRect(x: 100, y: 150, width: 320, height: 200)
+    let frozen = FrozenCapture(tiles: [FrozenCaptureTile(region: region, image: image)])
+    let editor = EditorController(image: image, region: region, frozenCapture: frozen)
+    editor.showWindow(nil)
+    defer { editor.close() }
+    editor.canvas.apply(Annotation(tool: .rectangle, start: CGPoint(x: 10, y: 10), end: CGPoint(x: 60, y: 60)))
+
+    let backdropCount = editor.diagnosticGeometry.backdrops
+    guard backdropCount > 0 else { throw CaptureError.message("未建立用于验证保存弹窗的冻结遮罩") }
+    guard let saveButton = editor.diagnosticToolbarViews.compactMap({ $0 as? NSButton }).first(where: { $0.toolTip == "保存 PNG ⌘S" }) else {
+        throw CaptureError.message("工具栏缺少保存 PNG 按钮")
+    }
+
+    let isOverlaySuspended: @MainActor () -> Bool = { [weak editor] in
+        guard let editor else { return false }
+        return editor.window?.isVisible == false
+            && !editor.diagnosticGeometry.toolbarVisible
+            && !editor.diagnosticSizeBadge.isVisible
+            && editor.diagnosticGeometry.backdrops == 0
+    }
+
+    var observedSuspended = false
+    var observedAllowedTypes: [UTType] = []
+    editor.chooseSaveURL = { [weak editor] panel in
+        observedAllowedTypes = panel.allowedContentTypes
+        editor?.showWindow(nil)
+        observedSuspended = isOverlaySuspended()
+        return nil
+    }
+    saveButton.performClick(nil)
+    guard observedSuspended, observedAllowedTypes == [.png] else {
+        throw CaptureError.message("打开保存面板时未先隐藏截图覆盖层，导致系统保存弹窗被遮挡")
+    }
+    guard editor.window?.isVisible == true, editor.diagnosticGeometry.toolbarVisible, editor.diagnosticSizeBadge.isVisible,
+          editor.diagnosticGeometry.backdrops == backdropCount, editor.captureRegion == region,
+          editor.canvas.state.annotations.count == 1
+    else { throw CaptureError.message("取消保存后未恢复原选区和标注") }
+
+    let outputURL = FileManager.default.temporaryDirectory.appendingPathComponent("screenshot-save-selftest-\(UUID().uuidString).png")
+    defer { try? FileManager.default.removeItem(at: outputURL) }
+    observedSuspended = false
+    editor.chooseSaveURL = { _ in
+        observedSuspended = isOverlaySuspended()
+        return outputURL
+    }
+    editor.canvas.saveDocument(nil)
+    guard observedSuspended else {
+        throw CaptureError.message("通过 ⌘S 保存时未先隐藏截图覆盖层")
+    }
+    guard let data = try? Data(contentsOf: outputURL),
+          let source = CGImageSourceCreateWithData(data as CFData, nil),
+          let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil),
+          decoded.width == 320, decoded.height == 200
+    else { throw CaptureError.message("通过保存入口导出的 PNG 无效或尺寸不符") }
+    guard editor.window?.isVisible == true, editor.diagnosticGeometry.toolbarVisible,
+          editor.diagnosticGeometry.backdrops == backdropCount
+    else { throw CaptureError.message("保存完成后未恢复截图编辑界面") }
+    print("截图保存：保存面板期间暂停覆盖层、取消与导出 PNG 恢复通过")
 }
 
 func runDiagnosticsSelfTest() async throws {
